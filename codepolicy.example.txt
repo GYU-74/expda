@@ -1,0 +1,14 @@
+# expbook 代码禁令示例：每行一条，# 开头为注释，空行忽略
+# 用于命令：python expbook.py codepolicy import codepolicy.example.txt
+# 写法：禁止：<函数全名>，AST 命中后一律拒绝执行（fail-closed）
+禁止：eval
+禁止：exec
+禁止：compile
+禁止：__import__
+禁止：os.system
+禁止：os.popen
+禁止：shutil.rmtree
+# 追加示例（按需打开）
+# 禁止：subprocess.call
+# 禁止：subprocess.Popen
+# 禁止：pickle.loads

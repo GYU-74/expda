@@ -1,0 +1,1128 @@
+#!/usr/bin/env python3
+# expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
+# 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
+# 设计给小模型当扩展命令调用，所有子命令支持 --json。
+import argparse, ast, hashlib, json, os, re, sqlite3, subprocess, sys, tempfile, time
+
+DB = os.environ.get("EXPBOOK_DB", os.path.expanduser("~/.expbook.db"))
+JUDGE_CMD = os.environ.get("EXPBOOK_JUDGE", "")
+JUDGE_TIMEOUT = int(os.environ.get("EXPBOOK_JUDGE_TIMEOUT", "120"))
+
+# ---------- 语义向量（无模型自动降级为词面相似度） ----------
+try:
+    from sentence_transformers import SentenceTransformer
+    _m = SentenceTransformer(os.environ.get("EXPBOOK_MODEL", "all-MiniLM-L6-v2"))
+    def embed(t): return _m.encode(t or " ", normalize_embeddings=True).tolist()
+    SEMANTIC = True
+except Exception:
+    def embed(t): return None
+    SEMANTIC = False
+
+def cos(a, b):
+    if not a or not b: return 0.0
+    d = sum(x*y for x, y in zip(a, b))
+    na = sum(x*x for x in a)**.5; nb = sum(y*y for y in b)**.5
+    return d/(na*nb) if na and nb else 0.0
+
+def tok(t):
+    s = (t or "").lower()
+    en = set(re.findall(r"[a-z_]\w{2,}", s))
+    zh = re.findall(r"[\u4e00-\u9fff]", s)
+    return en | set("".join(x) for x in zip(zh, zh[1:])) | set(zh)
+def lex(a, b):
+    ta, tb = tok(a), tok(b)
+    return len(ta & tb)/len(ta | tb) if ta and tb else 0.0
+def sim(a, b):
+    va, vb = embed(a), embed(b)
+    return cos(va, vb) if (va and vb) else lex(a, b)
+
+_env_ms = os.environ.get("EXPBOOK_MIN_SCORE", "")
+MIN_SCORE = float(_env_ms) if _env_ms else None
+
+# ---------- 特点提炼 ----------
+def fp(msg):
+    s = (msg or "").lower()
+    s = re.sub(r"/[\w./-]+", "<path>", s); s = re.sub(r"0x[0-9a-f]+", "<hex>", s)
+    s = re.sub(r"\b\d+\b", "<num>", s); s = re.sub(r"\s+", " ", s).strip()
+    return hashlib.sha1(s.encode()).hexdigest()[:12]
+
+RULES = [(r"filesz|p_align|program header|对齐", "ELF对齐"),
+         (r"undefined reference|ld returned|cannot find -l", "链接"),
+         (r"segfault|SIGSEGV|core dump|heap-buffer", "内存越界"),
+         (r"timeout|ETIMEDOUT|deadline exceeded", "超时"),
+         (r"traceback|exception|assert", "运行时异常"),
+         (r"permission denied|403|forbidden", "权限"),
+         (r"connection refused|ECONNREFUSED|dial tcp", "连接")]
+
+def feats(msg):
+    out = [t for rx, t in RULES if re.search(rx, msg or "", re.I)]
+    return ",".join(out + list(dict.fromkeys(re.findall(r"[A-Za-z_]\w{3,}", msg or "")))[:5])
+def guess_feature(msg):
+    c = [t for rx, t in RULES if re.search(rx, msg or "", re.I)]
+    return c[0] if c else "未分类"
+
+# ---------- 存储 ----------
+CONTRACT0 = ["更接近根因的更好：解释现象的最小机制，而非表层症状",
+             "更可迁移的更好：不依赖具体路径、变量名、环境细节",
+             "能挂到教材知识路径上的更好：与既有结构骨架一致",
+             "副作用更小的更好：不引入新假设、不掩盖其他问题",
+             "证据不足就判平局，禁止强行选出赢家"]
+
+# 验证协议：每条 claim 必须过五道闸，全过才准记「已验证」
+PROTOCOL0 = ["G1 可执行：必须有可执行命令；纯文字声明一律判未验证",
+             "G2 退出码：命令退出码必须等于期望值（默认 0），否则判失败",
+             "G3 断言：至少一条断言（contains/regex/eq/ne/empty/nonempty），无断言判未验证",
+             "G4 证据：必须留存输出尾部与 sha256；证据缺失判未验证",
+             "G5 拒绝降级：失败或证据不足只能报失败/未验证，禁止改写成推测结论"]
+
+def db():
+    c = sqlite3.connect(DB)
+    c.execute("CREATE TABLE IF NOT EXISTS exp(id TEXT PRIMARY KEY,feature TEXT,kind TEXT,fp TEXT,"
+              "feats TEXT,raw TEXT,note TEXT,step TEXT,vec BLOB,seen INTEGER,last INTEGER)")
+    c.execute("CREATE TABLE IF NOT EXISTS contract(idx INTEGER PRIMARY KEY,text TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS cmp(id TEXT PRIMARY KEY,feature TEXT,a TEXT,b TEXT,"
+              "verdict TEXT,margin TEXT,method TEXT,at INTEGER)")
+    c.execute("CREATE TABLE IF NOT EXISTS links(src TEXT,dst TEXT,n INTEGER,PRIMARY KEY(src,dst))")
+    c.execute("CREATE TABLE IF NOT EXISTS book(id TEXT PRIMARY KEY,path TEXT,content TEXT,tags TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS protocol(idx INTEGER PRIMARY KEY,text TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS codepolicy(idx INTEGER PRIMARY KEY,text TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS verify(id TEXT PRIMARY KEY,feature TEXT,claim TEXT,"
+              "cmd TEXT,code INTEGER,verdict TEXT,gates TEXT,evidence TEXT,sha TEXT,at INTEGER)")
+    c.execute("CREATE TABLE IF NOT EXISTS frag(id TEXT PRIMARY KEY,feature TEXT,name TEXT,need TEXT,"
+              "fin TEXT,fout TEXT,source TEXT,code TEXT,sha TEXT,probed INTEGER,at INTEGER)")
+    c.execute("CREATE TABLE IF NOT EXISTS compose(id TEXT PRIMARY KEY,feature TEXT,need TEXT,"
+              "chain TEXT,verdict TEXT,path TEXT,at INTEGER)")
+    c.execute("CREATE TABLE IF NOT EXISTS assoc(id TEXT PRIMARY KEY,need TEXT,fid TEXT,"
+              "why TEXT,at INTEGER)")
+    if c.execute("SELECT COUNT(*) FROM contract").fetchone()[0] == 0:
+        c.executemany("INSERT INTO contract VALUES(?,?)", list(enumerate(CONTRACT0)))
+    if c.execute("SELECT COUNT(*) FROM protocol").fetchone()[0] == 0:
+        c.executemany("INSERT INTO protocol VALUES(?,?)", list(enumerate(PROTOCOL0)))
+    if c.execute("SELECT COUNT(*) FROM codepolicy").fetchone()[0] == 0:
+        c.executemany("INSERT INTO codepolicy VALUES(?,?)", list(enumerate(CODEPOLICY0)))
+    c.commit(); return c
+
+def record(feature, kind, msg, note=None, step=None):
+    c, f = db(), fp(msg)
+    if c.execute("SELECT seen FROM exp WHERE id=?", (f,)).fetchone():
+        c.execute("UPDATE exp SET seen=seen+1,last=?,note=COALESCE(?,note),step=COALESCE(?,step) "
+                  "WHERE id=?", (int(time.time()), note, step, f))
+        c.commit(); c.close(); return f
+    v = embed(msg)
+    c.execute("INSERT INTO exp VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+              (f, feature, kind, f, feats(msg), (msg or "")[:4000], note, step,
+               json.dumps(v) if v else None, 1, int(time.time())))
+    c.commit(); c.close(); return f
+
+def link(src, dst):
+    if not src or not dst or src == dst: return
+    c = db(); c.execute("INSERT INTO links VALUES(?,?,1) ON CONFLICT(src,dst) DO UPDATE SET n=n+1",
+                        (src, dst)); c.commit(); c.close()
+
+# ---------- 跨域检索（feature 是标签，不是墙） ----------
+def match(feature, msg, min_score=None):
+    thr = min_score if min_score is not None else (
+        MIN_SCORE if MIN_SCORE is not None else (0.55 if SEMANTIC else 0.16))
+    c, v, best, bs, f = db(), embed(msg), None, 0.0, fp(msg)
+    for (i, ft, k, p_, raw, note, vec, seen) in c.execute(
+            "SELECT id,feature,kind,fp,raw,note,vec,seen FROM exp").fetchall():
+        s = cos(v, json.loads(vec)) if (v and vec) else sim(msg, raw)
+        if p_ == f: s = max(s, 0.85)
+        if s > bs: bs, best = s, dict(id=i, feature=ft, kind=k, note=note, seen=seen, raw=raw[:200])
+    for (i, path, content, tags) in c.execute("SELECT id,path,content,tags FROM book").fetchall():
+        s = sim(msg, path + " " + content)
+        if s > bs: bs, best = s, dict(id=i, feature=path, kind="textbook",
+                                      note=content[:200], seen=0, raw=content[:200])
+    c.close()
+    if best and bs >= thr:
+        link(feature, best["feature"])
+        best.update(score=round(bs, 3), cross_domain=best["feature"] != feature)
+        return best
+    return None
+
+# ---------- 契约（完全可编辑） ----------
+def contract():
+    c = db(); r = [t for (t,) in c.execute("SELECT text FROM contract ORDER BY idx")]; c.close()
+    return r
+def contract_add(text):
+    c = db(); n = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM contract").fetchone()[0]
+    c.execute("INSERT INTO contract VALUES(?,?)", (n, text)); c.commit(); c.close(); return n
+def contract_del(idx):
+    c = db()
+    if not c.execute("SELECT 1 FROM contract WHERE idx=?", (idx,)).fetchone():
+        c.close(); return False
+    c.execute("DELETE FROM contract WHERE idx=?", (idx,))
+    for i, (t,) in enumerate(c.execute("SELECT text FROM contract ORDER BY idx").fetchall()):
+        c.execute("UPDATE contract SET idx=?,text=? WHERE idx=?", (i, t, i))
+    c.commit(); c.close(); return True
+def contract_set(idx, text):
+    c = db()
+    if not c.execute("SELECT 1 FROM contract WHERE idx=?", (idx,)).fetchone():
+        c.close(); return False
+    c.execute("UPDATE contract SET text=? WHERE idx=?", (text, idx)); c.commit(); c.close(); return True
+def contract_reset():
+    c = db(); c.execute("DELETE FROM contract")
+    c.executemany("INSERT INTO contract VALUES(?,?)", list(enumerate(CONTRACT0)))
+    c.commit(); c.close()
+def contract_import(path):
+    lines = [l.strip() for l in open(path, encoding="utf-8") if l.strip() and not l.startswith("#")]
+    c = db(); have = {t for (t,) in c.execute("SELECT text FROM contract").fetchall()}
+    n = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM contract").fetchone()[0]; add = 0
+    for t in lines:
+        if t in have: continue
+        have.add(t); c.execute("INSERT INTO contract VALUES(?,?)", (n+add, t)); add += 1
+    c.commit(); c.close(); return add
+
+# ---------- 验证协议（可编辑；verify 每跑一次实时读取） ----------
+def protocol():
+    c = db(); r = [t for (t,) in c.execute("SELECT text FROM protocol ORDER BY idx")]; c.close()
+    return r
+def protocol_add(text):
+    c = db(); n = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM protocol").fetchone()[0]
+    c.execute("INSERT INTO protocol VALUES(?,?)", (n, text)); c.commit(); c.close(); return n
+def protocol_del(idx):
+    c = db()
+    if not c.execute("SELECT 1 FROM protocol WHERE idx=?", (idx,)).fetchone():
+        c.close(); return False
+    c.execute("DELETE FROM protocol WHERE idx=?", (idx,))
+    for i, (t,) in enumerate(c.execute("SELECT text FROM protocol ORDER BY idx").fetchall()):
+        c.execute("UPDATE protocol SET idx=?,text=? WHERE idx=?", (i, t, i))
+    c.commit(); c.close(); return True
+def protocol_set(idx, text):
+    c = db()
+    if not c.execute("SELECT 1 FROM protocol WHERE idx=?", (idx,)).fetchone():
+        c.close(); return False
+    c.execute("UPDATE protocol SET text=? WHERE idx=?", (text, idx)); c.commit(); c.close(); return True
+def protocol_reset():
+    c = db(); c.execute("DELETE FROM protocol")
+    c.executemany("INSERT INTO protocol VALUES(?,?)", list(enumerate(PROTOCOL0)))
+    c.commit(); c.close()
+def protocol_import(path):
+    lines = [l.strip() for l in open(path, encoding="utf-8") if l.strip() and not l.startswith("#")]
+    c = db(); have = {t for (t,) in c.execute("SELECT text FROM protocol").fetchall()}
+    n = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM protocol").fetchone()[0]; add = 0
+    for t in lines:
+        if t in have: continue
+        have.add(t); c.execute("INSERT INTO protocol VALUES(?,?)", (n+add, t)); add += 1
+    c.commit(); c.close(); return add
+
+# ---------- 验证执行：五道闸，全过才准叫「已验证」 ----------
+ASSERT_RE = re.compile(r"^(contains|regex|eq|ne|empty|nonempty):(.*)$", re.S)
+
+def _断言(spec, code, text):
+    m = ASSERT_RE.match(spec)
+    kind, val = (m.group(1), m.group(2)) if m else ("contains", spec)
+    if kind == "contains": return (val in text, f"contains -> 输出含「{val}」")
+    if kind == "regex": return (bool(re.search(val, text, re.S)), f"regex -> 匹配 /{val}/")
+    if kind == "eq": return (str(code) == val.strip(), f"eq -> 退出码={val.strip()}")
+    if kind == "ne": return (str(code) != val.strip(), f"ne -> 退出码≠{val.strip()}")
+    if kind == "empty": return (not text.strip(), "empty -> 输出为空")
+    if kind == "nonempty": return (bool(text.strip()), "nonempty -> 输出非空")
+    return (False, f"未知断言类型：{kind}")
+
+def verify_run(feature, claim, cmd, asserts, expect=0, reps=1, timeout=60, as_json=False):
+    """跑验证协议。返回 verdict = verified / failed / unverified。"""
+    gates = []   # [(闸名, 过, 说明)]
+    out_all, code = "", None
+    reps = max(1, int(reps or 1))
+
+    # G1 可执行
+    if not cmd:
+        gates.append(("G1", False, "没有命令：纯文字声明不得记为已验证"))
+        verdict = "unverified"
+    else:
+        gates.append(("G1", True, "有可执行命令"))
+
+    if cmd:
+        codes, outs = [], []
+        for _ in range(reps):
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                o = (p.stdout or "") + (p.stderr or "")
+                out_all += o
+                outs.append(o)
+                codes.append(p.returncode)
+            except subprocess.TimeoutExpired:
+                gates.append(("G2", False, f"超时 {timeout}s"))
+                codes.append("timeout")
+                outs.append("")
+            except Exception as e:
+                gates.append(("G2", False, f"无法执行：{e}"))
+                codes.append("error")
+                outs.append("")
+        code = codes[0]
+        # G2 退出码（reps>1 时要求每次都等于期望）
+        ok2 = all(str(c) == str(expect) for c in codes)
+        gates.append(("G2", ok2, f"退出码={codes} 期望={expect}"))
+        # G5 可复算（多次跑必须同码）
+        if reps > 1:
+            same = len(set(str(c) for c in codes)) == 1
+            gates.append(("G5", same, f"重复 {reps} 次退出码一致" if same else "重复跑结果不一致"))
+
+        # G3 断言（多次跑时逐次校验，全部通过才算过）
+        if not asserts:
+            gates.append(("G3", False, "没有断言：不得记为已验证"))
+        else:
+            for spec in asserts:
+                rs = [_断言(spec, c, o) for c, o in zip(codes, outs)]
+                ok = bool(rs) and all(r[0] for r in rs)
+                hit = sum(1 for r in rs if r[0])
+                msg = rs[0][1] if len(rs) == 1 else f"{rs[0][1]}（{hit}/{len(rs)} 次命中）"
+                gates.append(("G3", ok, msg))
+
+        # G4 证据
+        tail = out_all[-2000:]
+        sha = hashlib.sha256(out_all.encode("utf-8", "replace")).hexdigest()[:16]
+        ok4 = bool(out_all.strip())
+        gates.append(("G4", ok4, f"证据 sha={sha} 字节={len(out_all)}"))
+
+        # 裁决：退出码/断言不符/重复不一致 -> failed；缺命令/缺断言/缺证据 -> unverified；全过 -> verified
+        no_assert = not asserts
+        failed = [g for g in gates if g[0] in ("G2", "G5") and not g[1]]
+        if asserts:
+            failed += [g for g in gates if g[0] == "G3" and not g[1]]
+        missing = [g for g in gates if g[0] == "G4" and not g[1]]
+        if no_assert:
+            missing += [g for g in gates if g[0] == "G3"]
+        verdict = "failed" if failed else ("unverified" if missing else "verified")
+        evidence = tail
+    else:
+        sha, evidence = "", ""
+
+    # G5 拒绝降级：判定语只允许三种，不生成推测
+    if verdict == "verified":
+        reason = "全部闸通过"
+    elif verdict == "failed":
+        reason = "；".join(g[2] for g in gates if not g[1])[:500]
+    else:
+        reason = "证据/断言不足，按协议不得记为已验证：" + "；".join(
+            g[2] for g in gates if not g[1])[:500]
+
+    vid = hashlib.sha1((feature + claim + " ".join(cmd or []) + str(time.time())).encode()).hexdigest()[:12]
+    c = db()
+    c.execute("INSERT INTO verify VALUES(?,?,?,?,?,?,?,?,?,?)",
+              (vid, feature, (claim or "")[:1000], " ".join(cmd or [])[:1000],
+               code if isinstance(code, int) else -1, verdict,
+               json.dumps([{"gate": g, "ok": ok, "why": why} for g, ok, why in gates],
+                          ensure_ascii=False),
+               evidence, sha, int(time.time())))
+    c.commit(); c.close()
+
+    res = dict(id=vid, feature=feature, claim=claim, verdict=verdict, reason=reason,
+               returncode=code, evidence_sha=sha, gates=[
+                   dict(gate=g, ok=ok, why=why) for g, ok, why in gates],
+               protocol=protocol())
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        for g, ok, why in gates:
+            print(f"[{g} {'通过' if ok else '未过'}] {why}")
+        print("裁决：" + {"verified": "已验证", "failed": "失败", "unverified": "未验证"}[verdict]
+              + f"（{reason}）")
+        print("协议：" + " | ".join(p.split("：")[0] for p in res["protocol"]))
+    return 0 if verdict == "verified" else 1
+
+def verify_show(feature=None, as_json=False):
+    c = db()
+    q = "SELECT id,feature,claim,verdict,code,sha,at FROM verify"
+    rows = c.execute(q + (" WHERE feature=? ORDER BY at DESC LIMIT 50" if feature
+                          else " ORDER BY at DESC LIMIT 50"),
+                     ((feature,) if feature else ())).fetchall()
+    c.close()
+    out = [dict(id=i, feature=f, claim=cl, verdict=v, code=co, sha=s, at=t)
+           for i, f, cl, v, co, s, t in rows]
+    if as_json: print(json.dumps({"rows": out}, ensure_ascii=False)); return
+    if not out: print("（还没有验证记录）"); return
+    for r in out:
+        print(f"[{r['verdict']:<10}] {r['feature']:<14} id={r['id']} 码={r['code']} "
+              f"证据={r['sha'] or '-'}  {r['claim'][:50]}")
+
+# ---------- 代码验证：静态禁令 + 语法 + 运行 + 断言 ----------
+CODEPOLICY0 = ["禁止：eval", "禁止：exec", "禁止：compile", "禁止：__import__",
+               "禁止：os.system", "禁止：os.popen", "禁止：shutil.rmtree"]
+
+def codepolicy():
+    c = db(); r = [t for (t,) in c.execute("SELECT text FROM codepolicy ORDER BY idx")]; c.close()
+    return r
+def codepolicy_add(text):
+    c = db(); n = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM codepolicy").fetchone()[0]
+    c.execute("INSERT INTO codepolicy VALUES(?,?)", (n, text)); c.commit(); c.close(); return n
+def codepolicy_reset():
+    c = db(); c.execute("DELETE FROM codepolicy")
+    c.executemany("INSERT INTO codepolicy VALUES(?,?)", list(enumerate(CODEPOLICY0)))
+    c.commit(); c.close()
+def codepolicy_import(path):
+    lines = [l.strip() for l in open(path, encoding="utf-8") if l.strip() and not l.startswith("#")]
+    c = db(); have = {t for (t,) in c.execute("SELECT text FROM codepolicy").fetchall()}
+    n = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM codepolicy").fetchone()[0]; add = 0
+    for t in lines:
+        if t in have: continue
+        have.add(t); c.execute("INSERT INTO codepolicy VALUES(?,?)", (n+add, t)); add += 1
+    c.commit(); c.close(); return add
+
+def _禁令集():
+    out = set()
+    for line in codepolicy():
+        if line.startswith("禁止："):
+            out.add(line.split("：", 1)[1].strip())
+    return out
+
+def _静态扫描(src, 禁令):
+    """返回 (语法错误, 命中禁令列表)。只做 AST 级判定，不执行代码。"""
+    import ast
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as e:
+        return f"第{e.lineno}行：{e.msg}", []
+    hits = []
+    def 名(expr):
+        if isinstance(expr, ast.Name): return expr.id
+        if isinstance(expr, ast.Attribute):
+            base = 名(expr.value)
+            return f"{base}.{expr.attr}" if base else expr.attr
+        return ""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            n = 名(node.func)
+            if n and n in 禁令:
+                hits.append(f"{n}() 第{getattr(node, 'lineno', '?')}行")
+            for kw in node.keywords:
+                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    hits.append(f"shell=True 第{getattr(node, 'lineno', '?')}行")
+    return "", hits
+
+def verify_code(feature, claim, path, asserts, expect=0, reps=1, timeout=60,
+                run_cmd=None, as_json=False, quiet=False, mutates=None):
+    """代码成品闸：不过静态/语法/运行/断言，就不得当成品输出。"""
+    from pathlib import Path
+    gates, outs, codes = [], [], []
+    源, sha = "", ""
+    语法错, hits = "", []
+    p = Path(path)
+    ok1 = p.is_file() and p.suffix.lower() == ".py"
+    gates.append(("G1", ok1, f"文件存在且为 .py：{path}"))
+    if ok1:
+        源 = p.read_text(encoding="utf-8", errors="replace")
+        sha = hashlib.sha256(源.encode()).hexdigest()[:16]
+        语法错, hits = _静态扫描(源, _禁令集())
+        gates.append(("G2", not 语法错, "语法通过" if not 语法错 else 语法错))
+        if 语法错:
+            gates.append(("G3", False, "语法未过，未做禁令扫描（fail-closed）"))
+        else:
+            gates.append(("G3", not hits, "未命中禁令" if not hits else "命中禁令：" + "，".join(hits)))
+    else:
+        gates.append(("G2", False, "无源码，无法做语法检查"))
+        gates.append(("G3", False, "无源码，无法做禁令扫描"))
+        语法错 = "无源码"
+
+    可运行 = ok1 and not 语法错 and not hits
+    if not 可运行:
+        gates.append(("G4", False, "静态闸未过，拒绝执行（fail-closed）"))
+        gates.append(("G5", False, "未执行，断言无从谈起"))
+        输出 = ""
+    else:
+        cmd = run_cmd or [sys.executable, str(p)]
+        for _ in range(max(1, int(reps or 1))):
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                o = (r.stdout or "") + (r.stderr or "")
+                outs.append(o); codes.append(r.returncode)
+            except subprocess.TimeoutExpired:
+                outs.append(""); codes.append("timeout")
+            except Exception as e:
+                outs.append(""); codes.append("error"); gates.append(("G4", False, f"无法执行：{e}"))
+        输出 = "".join(outs)
+        ok4 = all(str(c) == str(expect) for c in codes) and len(codes) == len(outs)
+        gates.append(("G4", ok4, f"运行退出码={codes} 期望={expect}"))
+        if not asserts:
+            gates.append(("G5", False, "没有断言：不得当成品输出"))
+        else:
+            for spec in asserts:
+                rs = [_断言(spec, c, o) for c, o in zip(codes, outs)]
+                ok = all(r[0] for r in rs)
+                gates.append(("G5", ok, rs[0][1] if len(rs) == 1
+                              else f"{rs[0][1]}（{sum(1 for r in rs if r[0])}/{len(rs)} 次）"))
+        gates.append(("G6", bool(输出.strip()), f"证据 sha={sha} 字节={len(输出)}"))
+
+    # G7 红态：拆掉保护必须坏。变异后仍然通过 = 假绿，断言没覆盖真实行为。
+    if mutates:
+        try:
+            变异源 = 源
+            命中 = []
+            for spec in mutates:
+                if "=>" not in spec:
+                    raise ValueError("变异写法应为 旧=>新")
+                old, new = spec.split("=>", 1)
+                if old not in 变异源:
+                    raise ValueError("变异点未命中：" + old)
+                变异源 = 变异源.replace(old, new)
+                命中.append(old)
+            with tempfile.TemporaryDirectory() as td:
+                mp = os.path.join(td, "mut_" + os.path.basename(str(p)))
+                with open(mp, "w", encoding="utf-8") as fh:
+                    fh.write(变异源)
+                基 = list(run_cmd or [sys.executable, str(p)])
+                mcmd = [mp if str(x) == str(p) else x for x in 基]
+                mr = subprocess.run(mcmd, capture_output=True, text=True, timeout=timeout)
+                mo = (mr.stdout or "") + (mr.stderr or "")
+                仍通过 = (str(mr.returncode) == str(expect)
+                          and all(_断言(s, mr.returncode, mo)[0] for s in asserts))
+            gates.append(("G7", not 仍通过,
+                          "红态成立：变异后未通过" if not 仍通过
+                          else "假绿：变异后仍通过，断言未覆盖 " + "；".join(命中)))
+        except Exception as e:
+            gates.append(("G7", False, f"红态无法执行：{e}"))
+
+    failed = [g for g in gates if g[0] in ("G2", "G3", "G4", "G7") and not g[1]]
+    if asserts and any(g[0] == "G5" and not g[1] for g in gates):
+        failed += [g for g in gates if g[0] == "G5" and not g[1]]
+    missing = [g for g in gates if g[0] in ("G1", "G5", "G6") and not g[1]]
+    verdict = "failed" if failed else ("unverified" if missing else "verified")
+    reason = ("全部闸通过" if verdict == "verified" else
+              "；".join(g[2] for g in (failed or missing))[:500])
+
+    vid = hashlib.sha1((feature + claim + path + str(time.time())).encode()).hexdigest()[:12]
+    c = db()
+    c.execute("INSERT INTO verify VALUES(?,?,?,?,?,?,?,?,?,?)",
+              (vid, feature, (claim or "")[:1000], path[:1000],
+               codes[0] if codes and isinstance(codes[0], int) else -1, verdict,
+               json.dumps([{"gate": g, "ok": ok, "why": why} for g, ok, why in gates],
+                          ensure_ascii=False),
+               输出[-2000:], sha, int(time.time())))
+    c.commit(); c.close()
+    # 接双面经验册：失败进错题，成功进成功路径
+    if verdict == "failed":
+        record(feature, "error", reason, claim, "verify-code")
+    elif verdict == "verified":
+        record(feature, "success", claim or "代码通过验证", claim, "verify-code")
+
+    res = dict(id=vid, feature=feature, claim=claim, path=path, verdict=verdict,
+               reason=reason, returncode=codes[0] if codes else None, sha=sha,
+               gates=[dict(gate=g, ok=ok, why=why) for g, ok, why in gates])
+    if quiet:
+        return res
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        for g, ok, why in gates:
+            print(f"[{g} {'通过' if ok else '未过'}] {why}")
+        print("裁决：" + {"verified": "已验证", "failed": "失败", "unverified": "未验证"}[verdict]
+              + f"（{reason}）")
+        print("提示：只有「已验证」才可当成品输出；失败/未验证必须丢弃或修改后重验。")
+    return 0 if verdict == "verified" else 1
+
+
+# ---------- 组策略箱：片段库 + 约束组合（产物仍须过 verify_code） ----------
+def frag():
+    c = db()
+    rows = c.execute("SELECT id,feature,name,need,fin,fout,source,code,sha,probed "
+                     "FROM frag ORDER BY feature,name").fetchall()
+    c.close()
+    keys = "id feature name need fin fout source code sha probed".split()
+    return [dict(zip(keys, r)) for r in rows]
+
+
+def _frag_tree(code):
+    try:
+        return ast.parse(code)
+    except SyntaxError as e:
+        raise ValueError(f"片段语法错：第 {e.lineno} 行 {e.msg}")
+
+
+def _frag_func(code):
+    names = [n.name for n in _frag_tree(code).body if isinstance(n, ast.FunctionDef)]
+    if len(names) != 1:
+        raise ValueError(f"片段必须正好一个函数，实际 {len(names)} 个")
+    return names[0]
+
+
+def _frag_imports(code):
+    out = []
+    for node in _frag_tree(code).body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            seg = ast.get_source_segment(code, node)
+            if seg:
+                out.append(seg.strip())
+    return out
+
+
+def frag_add(feature, name, need, fin, fout, code, source="", probe=""):
+    """登记片段：一个函数 + 声明输入/输出类型；--probe 可自检。"""
+    code = (code or "").strip() + "\n"
+    func = _frag_func(code)
+    if not (need or "").strip():
+        raise ValueError("--need 不能为空：它决定需求怎么命中该片段")
+    fid = hashlib.sha1(code.encode()).hexdigest()[:12]
+    probed, note = 0, ""
+    if (probe or "").strip():
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "frag.py")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(code + f"\nprint({func}({probe}))\n")
+            try:
+                r = subprocess.run([sys.executable, p], capture_output=True, text=True, timeout=30)
+                ok = r.returncode == 0 and bool((r.stdout or "").strip())
+                probed = 1 if ok else 2
+                note = ((r.stdout or "") + (r.stderr or "")).strip()[:200]
+            except subprocess.TimeoutExpired:
+                probed, note = 2, "自检超时"
+    c = db()
+    c.execute("INSERT OR REPLACE INTO frag VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+              (fid, feature, name, need, fin, fout, source or "", code, fid, probed, int(time.time())))
+    c.commit(); c.close()
+    return dict(id=fid, func=func, probed=probed, note=note)
+
+
+def frag_del(fid):
+    c = db(); n = c.execute("DELETE FROM frag WHERE id=?", (fid,)).rowcount
+    c.commit(); c.close(); return n
+
+
+def frag_reset():
+    c = db(); c.execute("DELETE FROM frag"); c.commit(); c.close()
+
+
+def frag_import(path):
+    data = json.loads(open(path, encoding="utf-8").read())
+    if not isinstance(data, list):
+        raise ValueError("清单必须是数组")
+    ids = []
+    base = os.path.dirname(os.path.abspath(path))
+    for row in data:
+        code = row.get("code") or ""
+        if not code and row.get("file"):
+            code = open(os.path.join(base, row["file"]), encoding="utf-8").read()
+        ids.append(frag_add(row.get("feature", "代码"), row.get("name", ""), row.get("need", ""),
+                            row.get("fin", ""), row.get("fout", ""), code,
+                            row.get("source", ""), row.get("probe", ""))["id"])
+    return ids
+
+
+def _frag_score(need, f):
+    text = f"{f['name']} {f['need']}"
+    base = sim(need, text) if SEMANTIC else float(len(tok(need) & tok(text)))
+    return base * max(0.0, float(f.get("_weight", 1.0)))
+
+
+def _frag_sig(f):
+    return f"{f['fin']}->{f['fout']}"
+
+
+def _chain(pool, need, start, goal, max_len):
+    """按 fin/fout 类型链搜索；走不通就返回 None，绝不硬拼。"""
+    def usable(f):
+        return _frag_score(need, f) > 0
+
+    entries = [f for f in pool if (f["source"] or "").strip()
+               and (start == "any" or f["fin"] == start)]
+    if not entries:
+        return None, f"没有可作起点的片段（需要带 source 表达式；start={start}）"
+    entries.sort(key=lambda f: -_frag_score(need, f))
+    best = []
+
+    def dfs(path, cur, used):
+        nonlocal best
+        if cur == goal:
+            if not best or len(path) < len(best):
+                best = list(path)
+            return True
+        if len(path) >= max_len:
+            return False
+        cands = [f for f in pool if f["fin"] == cur and f["id"] not in used and usable(f)]
+        cands.sort(key=lambda f: -_frag_score(need, f))
+        for f in cands:
+            used.add(f["id"]); path.append(f)
+            if dfs(path, f["fout"], used):
+                return True
+            path.pop(); used.discard(f["id"])
+        return False
+
+    for e in entries:
+        if dfs([e], e["fout"], {e["id"]}):
+            return best, ""
+    return None, f"没有从 {start} 到 {goal} 的类型链：缺中间片段，拒绝拼凑"
+
+
+def _frag_body(code):
+    """取出函数体，去掉顶层 import（import 统一提到文件头）。"""
+    tree = _frag_tree(code)
+    drop = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            drop.update(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+    lines = code.splitlines()
+    return "\n".join(l for i, l in enumerate(lines, 1) if i not in drop).strip()
+
+
+def _assemble(chain):
+    imports, seen, body, names = [], set(), [], []
+    for f in chain:
+        for line in _frag_imports(f["code"]):
+            key = " ".join(line.split())
+            if key not in seen:
+                seen.add(key); imports.append(line)
+        body.append(_frag_body(f["code"]))
+        names.append(_frag_func(f["code"]))
+    lines = ["# 由 expbook compose 生成｜片段链：" + " -> ".join(f["name"] for f in chain),
+             "# 函数体来自片段库；编排为新生代码，必须过 verify-code 才可用"]
+    if imports:
+        lines.append("\n".join(imports))
+        lines.append("")
+    lines.append("\n\n".join(body))
+    lines.append("")
+    lines.append("def main():")
+    lines.append("    v = " + chain[0]["source"].strip())
+    for n in names:
+        lines.append(f"    v = {n}(v)")
+    lines.append("    print(v)")
+    lines += ["", 'if __name__ == "__main__":', "    main()"]
+    return "\n".join(lines) + "\n", names
+
+
+def compose(feature, need, goal="str", start="any", max_len=4, allow_unprobed=False,
+            asserts=(), expect=0, reps=1, timeout=60, as_json=False, inp="", assoc=True,
+            weights=None):
+    """需求 → 片段 → 约束组合 → verify-code。不过闸就不输出代码。"""
+    if not (need or "").strip():
+        print("compose 需要 --need（一句话说清要干什么）"); return 2
+    if not asserts:
+        print("compose 需要至少一条 --assert：没有断言的组合只能算未验证，不得输出"); return 2
+    allf = [f for f in frag() if allow_unprobed or f["probed"] != 2]
+    if weights:
+        allf = [{**f, "_weight": float(weights.get(f["id"], 1.0))} for f in allf]
+    bad = [f for f in frag() if f["probed"] == 2] if not allow_unprobed else []
+    pool = [f for f in allf if not feature or feature in (f["feature"] or "")]
+    if not pool:
+        print("片段库为空（或自检失败的片段已被排除）：先用 frag add 登记"); return 1
+    chain, why = _chain(pool, need, start, goal, max(1, int(max_len)))
+    via = {}
+    if not chain and assoc:
+        # 联想：跨域放宽，放开 feature 限制全库按需求找
+        chain, why2 = _chain(allf, need, start, goal, max(1, int(max_len)))
+        if chain:
+            for f in chain:
+                if feature and feature not in (f["feature"] or ""):
+                    via[f["name"]] = f"跨域：{f['feature']}"
+            cc = db()
+            ids = {f["name"]: f["id"] for f in chain}
+            for name, reason in via.items():
+                aid = hashlib.sha1((need + name + reason).encode()).hexdigest()[:12]
+                cc.execute("INSERT OR REPLACE INTO assoc VALUES(?,?,?,?,?)",
+                           (aid, need, ids.get(name, ""), reason, int(time.time())))
+            cc.commit(); cc.close()
+        else:
+            why = why + "；联想扩展后：" + why2
+    if not chain:
+        拒绝 = dict(ok=False, reason=why, need=need, goal=goal,
+                    available=sorted({_frag_sig(f) for f in pool}))
+        if as_json:
+            print(json.dumps(拒绝, ensure_ascii=False))
+        else:
+            print("拒绝组合：" + why)
+            print("可用类型链：" + "，".join(拒绝["available"]))
+            print("提示：缺件时登记新片段，不要用生成模型猜一段补上。")
+        return 1
+    code, names = _assemble(chain)
+    cid = hashlib.sha1((need + code).encode()).hexdigest()[:12]
+    keep_dir = os.path.join(os.path.dirname(os.path.abspath(DB)), "compose_out")
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, f"compose_{cid}.py")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(code)
+        run_cmd = [sys.executable, p] + ([inp] if inp else [])
+        res = verify_code(feature or "代码/组合", "组合：" + need, p, list(asserts),
+                          expect, reps, timeout, run_cmd, False, True)
+    saved = ""
+    if res["verdict"] == "verified":
+        os.makedirs(keep_dir, exist_ok=True)
+        saved = os.path.join(keep_dir, f"compose_{cid}.py")
+        with open(saved, "w", encoding="utf-8") as fh:
+            fh.write(code)
+    c = db()
+    c.execute("INSERT OR REPLACE INTO compose VALUES(?,?,?,?,?,?,?)",
+              (cid, feature, need, json.dumps(names, ensure_ascii=False),
+               res["verdict"], saved, int(time.time())))
+    c.commit(); c.close()
+    out = dict(id=cid, need=need, chain=names, verdict=res["verdict"],
+               reason=res["reason"], code=code, path=saved, gates=res["gates"],
+               fragments=[{"id": f["id"], "name": f["name"], "feature": f["feature"],
+                           "fin": f["fin"], "fout": f["fout"]} for f in chain],
+               assoc=via, excluded=[f["id"] for f in bad])
+    if as_json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print("片段链：" + " -> ".join(names))
+        for name, reason in via.items():
+            print(f"联想引入：{name}（{reason}）")
+        for g in res["gates"]:
+            print(f"[{g['gate']} {'通过' if g['ok'] else '未过'}] {g['why']}")
+        print("裁决：" + {"verified": "已验证", "failed": "失败",
+                          "unverified": "未验证"}[res["verdict"]] + f"（{res['reason']}）")
+        if res["verdict"] == "verified":
+            print("\n" + code)
+        else:
+            print("\n未通过验证，按协议不输出代码。修片段或补断言后重跑。")
+    return 0 if res["verdict"] == "verified" else 1
+
+
+# ---------- 契约比较（只比不选 + 双向消偏） ----------
+def judge_once(cmd, pr, a, b):
+    prompt = ("你是评审。只依据下列准则判断，不要打分，只回答 A / B / tie。\n准则：\n"
+              + "\n".join(f"{i+1}. {p}" for i, p in enumerate(pr))
+              + f"\n\nA:\n{a}\n\nB:\n{b}\n\n答案：")
+    try:
+        p = subprocess.run(cmd, shell=True, input=prompt, capture_output=True, text=True,
+                           timeout=JUDGE_TIMEOUT)
+        o = (p.stdout or "").strip().upper()
+        for t in ("A", "B", "TIE"):
+            if t in o: return t.lower() if t != "TIE" else "tie"
+    except Exception:
+        pass
+    return None
+
+def compare(feature, a, b, judge_cmd=None):
+    pr, method, verdict = contract(), "heuristic", None
+    jc = judge_cmd or JUDGE_CMD
+    if jc and pr:
+        m1 = judge_once(jc, pr, a, b)
+        m2 = judge_once(jc, pr, b, a)
+        m2 = {"a": "b", "b": "a", "tie": "tie", None: None}[m2]
+        if m1 and m2:
+            method, verdict = "judge", (m1 if m1 == m2 else "tie")
+    if verdict is None:
+        if pr:
+            sa = sum(sim(a, p) for p in pr)/len(pr); sb = sum(sim(b, p) for p in pr)/len(pr)
+            gap = abs(sa-sb)
+            verdict = "a" if sa > sb else ("b" if sb > sa else "tie")
+            margin = ("明显" if gap > 0.15 else "轻微") if verdict != "tie" else "无"
+        else:
+            verdict, margin = "tie", "无（契约为空）"
+    else:
+        margin = "未知"
+    i = hashlib.sha1((feature+a+b+str(time.time())).encode()).hexdigest()[:12]
+    c = db(); c.execute("INSERT INTO cmp VALUES(?,?,?,?,?,?,?,?)",
+                        (i, feature, a[:2000], b[:2000], verdict, margin, method, int(time.time())))
+    c.commit(); c.close()
+    return dict(id=i, verdict=verdict, margin=margin, method=method, principles=pr)
+
+# ---------- 批量导入 ----------
+def import_file(path, feature=None, auto=False, dry=False, as_json=False):
+    items = []
+    for line in open(path, encoding="utf-8"):
+        line = line.rstrip("\n")
+        if not line.strip(): continue
+        if line.lstrip().startswith("{"):
+            try:
+                d = json.loads(line)
+                items.append(dict(msg=d.get("msg") or d.get("raw") or "",
+                                  note=d.get("note"), feature=d.get("feature")))
+                continue
+            except Exception: pass
+        if "|||" in line:
+            m, n = line.split("|||", 1)
+            items.append(dict(msg=m.strip(), note=n.strip(), feature=None))
+        else:
+            items.append(dict(msg=line.strip(), note=None, feature=None))
+    for it in items:
+        it["feature"] = it["feature"] or feature or (guess_feature(it["msg"]) if auto else (feature or "未分类"))
+    if dry:
+        out = dict(total=len(items), sample=items[:5])
+        print(json.dumps(out, ensure_ascii=False) if as_json else
+              f"将导入 {len(items)} 条（前5条预览）：\n" + "\n".join(
+                  f"  [{it['feature']}] {it['msg'][:80]}" for it in items[:5]))
+        return len(items)
+    added = 0
+    for it in items:
+        before = db().execute("SELECT COUNT(*) FROM exp").fetchone()[0]
+        record(it["feature"], "error", it["msg"], it.get("note"), "import")
+        after = db().execute("SELECT COUNT(*) FROM exp").fetchone()[0]
+        if after > before: added += 1
+    out = dict(total=len(items), added=added, duplicated=len(items)-added)
+    print(json.dumps(out, ensure_ascii=False) if as_json else
+          f"导入完成：新增 {added} 条，重复跳过 {len(items)-added} 条")
+    return len(items)
+
+# ---------- 自动捕获 ----------
+ERR = re.compile(r"error|fail|exception|traceback|undefined|assert|denied|refused", re.I)
+def parse_error(out):
+    c = [l.strip() for l in (out or "").splitlines() if ERR.search(l)]
+    return c[-1][:500] if c else ""
+
+def run_cmd(feature, step, note, record_success, cmd, as_json=False):
+    if not cmd:
+        print("run 需要命令：run --feature X -- <命令>"); return 2
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    err = parse_error((p.stdout or "") + (p.stderr or ""))
+    res = dict(returncode=p.returncode, feature=feature, step=step)
+    if err:
+        h = match(feature, err)
+        if h:
+            link(feature, h["feature"]); res["hit"] = h
+            if not as_json:
+                tag = {"error": "错题", "success": "成功", "textbook": "教材"}[h["kind"]]
+                ar = "<-> 跨域联想 " if h.get("cross_domain") else ""
+                print(f"[{ar}{tag} 命中 {h['id']} 见{h['seen']}次 相似度{h['score']}]\n"
+                      f"   来源域={h['feature']}  说明={h['note'] or '（无备注）'}")
+        rid = record(feature, "error", err, note, step); res["recorded"] = "error"
+        if not as_json and not h:
+            print("[已入册] id=" + rid + " 域=" + feature + "（无相似历史，新区域）")
+    elif record_success and p.returncode == 0:
+        record(feature, "success", note or " ".join(cmd), note, step); res["recorded"] = "success"
+    if as_json: print(json.dumps(res, ensure_ascii=False))
+    elif not err: print("[通过]" + ("  成功路径已入册" if res.get("recorded") else ""))
+    return p.returncode
+
+# ---------- 导出 / 统计 / 势能 ----------
+def export(fmt, out=None):
+    c, lines = db(), []
+    if fmt == "qa":
+        for (i, ft, k, raw, note) in c.execute(
+                "SELECT id,feature,kind,raw,note FROM exp WHERE kind='error'").fetchall():
+            lines.append(json.dumps({"id": i, "feature": ft,
+                "instruction": f"现象：{raw}\n请分析根因并给出可迁移的修复路径。",
+                "output": f"反思：{note or '待补充'}\n正确路径：待补充"}, ensure_ascii=False))
+    else:
+        for (i, ft, a, b, v, mg) in c.execute(
+                "SELECT id,feature,a,b,verdict,margin FROM cmp").fetchall():
+            if v == "tie": continue
+            ch, rj = (a, b) if v == "a" else (b, a)
+            lines.append(json.dumps({"id": i, "feature": ft, "margin": mg,
+                "chosen": ch, "rejected": rj}, ensure_ascii=False))
+    c.close()
+    text = "\n".join(lines) + ("\n" if lines else "")
+    if out:
+        open(out, "w", encoding="utf-8").write(text); print(f"已导出 {len(lines)} 条 -> {out}")
+    else:
+        print(text or "（无可导出记录）")
+    return len(lines)
+
+def degrees():
+    c = db(); ls = c.execute("SELECT src,dst,n FROM links").fetchall(); c.close()
+    d = {}
+    for s, t, n in ls:
+        d[s] = d.get(s, 0)+n; d[t] = d.get(t, 0)+n
+    return d, ls
+
+def stats(as_json=False):
+    c = db()
+    rows = c.execute("SELECT feature,SUM(kind='error'),SUM(kind='success'),SUM(kind='textbook') "
+                     "FROM exp GROUP BY feature").fetchall(); c.close()
+    d, ls = degrees()
+    out = dict(features=[], isolated=[], links=len(ls))
+    for ft, ne, ns, nt in rows:
+        out["features"].append(dict(feature=ft, error=ne, success=ns, textbook=nt, cross_hits=d.get(ft, 0)))
+        if d.get(ft, 0) == 0: out["isolated"].append(ft)
+    if as_json: print(json.dumps(out, ensure_ascii=False)); return
+    print(f"{'功能标识':<18}{'错':>4}{'成':>4}{'教':>4}{'跨域命中':>8}")
+    for f in out["features"]:
+        print(f"{f['feature']:<18}{f['error']:>4}{f['success']:>4}{f['textbook']:>4}{f['cross_hits']:>8}")
+    if out["isolated"]: print(" 孤立域（无跨域命中，联想未建立）：" + ", ".join(out["isolated"]))
+
+def drive(as_json=False):
+    c = db()
+    rows = c.execute("SELECT feature,SUM(kind='error'),SUM(kind='success') FROM exp GROUP BY feature").fetchall()
+    c.close(); d, _ = degrees(); gaps = []
+    for ft, ne, ns in rows:
+        if ne and not ns: gaps.append(f"错误悬空：{ft} 有 {ne} 条错、0 条成功，缺可迁移解法")
+        if ne and d.get(ft, 0) == 0: gaps.append(f"结构孤岛：{ft} 未与任何其他域产生跨域命中")
+    if not gaps: gaps.append("暂无明显缺口；可注入异质领域样本提高关系多样性")
+    if as_json: print(json.dumps({"gaps": gaps}, ensure_ascii=False))
+    else:
+        print("当前结构缺口（不构成指令，仅供选择）：")
+        for g in gaps: print("  - " + g)
+
+def doctor(as_json=False):
+    c = db()
+    info = dict(db=DB, semantic=SEMANTIC, exp=c.execute("SELECT COUNT(*) FROM exp").fetchone()[0],
+                book=c.execute("SELECT COUNT(*) FROM book").fetchone()[0],
+                cmp=c.execute("SELECT COUNT(*) FROM cmp").fetchone()[0], contract=len(contract()),
+                protocol=len(protocol()), codepolicy=len(codepolicy()),
+                verify=c.execute("SELECT COUNT(*) FROM verify").fetchone()[0],
+                verified=c.execute("SELECT COUNT(*) FROM verify WHERE verdict='verified'").fetchone()[0],
+                frag=c.execute("SELECT COUNT(*) FROM frag").fetchone()[0],
+                compose=c.execute("SELECT COUNT(*) FROM compose").fetchone()[0],
+                composed_ok=c.execute("SELECT COUNT(*) FROM compose WHERE verdict='verified'").fetchone()[0],
+                assoc=c.execute("SELECT COUNT(*) FROM assoc").fetchone()[0])
+    c.close()
+    if as_json: print(json.dumps(info, ensure_ascii=False))
+    else:
+        for k, v in info.items(): print(f"{k}: {v}")
+        if not SEMANTIC: print("提示：未装 sentence-transformers，已退回词面相似度")
+
+# ---------- CLI ----------
+def main():
+    ap = argparse.ArgumentParser(prog="expbook")
+    ap.add_argument("--json", action="store_true")
+    sub = ap.add_subparsers(dest="t", required=True)
+
+    r = sub.add_parser("run"); r.add_argument("--feature", required=True); r.add_argument("--step", default="")
+    r.add_argument("--note"); r.add_argument("--record-success", action="store_true")
+    r.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    m = sub.add_parser("match"); m.add_argument("--feature", required=True); m.add_argument("text")
+
+    cmp_ = sub.add_parser("compare"); cmp_.add_argument("--feature", required=True); cmp_.add_argument("--judge")
+    cmp_.add_argument("a"); cmp_.add_argument("b")
+
+    k = sub.add_parser("contract")
+    k.add_argument("op", nargs="?", default="show",
+                   choices=["show", "add", "del", "set", "reset", "import"])
+    k.add_argument("arg1", nargs="?"); k.add_argument("arg2", nargs="?")
+
+    b = sub.add_parser("book"); b.add_argument("op", choices=["add", "show"]); b.add_argument("--path", default="")
+    b.add_argument("--content", default=""); b.add_argument("--tags", default="")
+
+    imp = sub.add_parser("import"); imp.add_argument("path")
+    imp.add_argument("--feature"); imp.add_argument("--auto-feature", action="store_true")
+    imp.add_argument("--dry-run", action="store_true")
+
+    sub.add_parser("stats"); sub.add_parser("drive"); sub.add_parser("doctor")
+    e = sub.add_parser("export"); e.add_argument("format", choices=["qa", "pair"]); e.add_argument("--out")
+
+    v = sub.add_parser("verify"); v.add_argument("--feature", default=""); v.add_argument("--claim", default="")
+    v.add_argument("--assert", dest="asserts", action="append", default=[])
+    v.add_argument("--expect", type=int, default=0); v.add_argument("--reps", type=int, default=1)
+    v.add_argument("--timeout", type=int, default=60); v.add_argument("--note")
+    v.add_argument("--show", action="store_true")
+    v.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    pr = sub.add_parser("protocol")
+    pr.add_argument("op", nargs="?", default="show",
+                    choices=["show", "add", "del", "set", "reset", "import"])
+    pr.add_argument("arg1", nargs="?"); pr.add_argument("arg2", nargs="?")
+
+    vc = sub.add_parser("verify-code")
+    vc.add_argument("--feature", required=True); vc.add_argument("--claim", default="")
+    vc.add_argument("--file", required=True)
+    vc.add_argument("--assert", dest="asserts", action="append", default=[])
+    vc.add_argument("--expect", type=int, default=0); vc.add_argument("--reps", type=int, default=1)
+    vc.add_argument("--timeout", type=int, default=60)
+    vc.add_argument("--mutate", dest="mutates", action="append", default=[])
+    vc.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    cp = sub.add_parser("codepolicy")
+    cp.add_argument("op", nargs="?", default="show", choices=["show", "reset", "import"])
+    cp.add_argument("arg1", nargs="?")
+
+    fg = sub.add_parser("frag")
+    fg.add_argument("op", nargs="?", default="show", choices=["show", "add", "del", "reset", "import"])
+    fg.add_argument("arg1", nargs="?")
+    fg.add_argument("--feature", default=""); fg.add_argument("--name", default="")
+    fg.add_argument("--need", default=""); fg.add_argument("--fin", default="")
+    fg.add_argument("--fout", default=""); fg.add_argument("--source", default="")
+    fg.add_argument("--code", default=""); fg.add_argument("--probe", default="")
+
+    cps = sub.add_parser("compose")
+    cps.add_argument("--feature", default=""); cps.add_argument("--need", required=True)
+    cps.add_argument("--goal", default="str"); cps.add_argument("--start", default="any")
+    cps.add_argument("--max-len", type=int, default=4)
+    cps.add_argument("--allow-unprobed", action="store_true")
+    cps.add_argument("--assert", dest="asserts", action="append", default=[])
+    cps.add_argument("--expect", type=int, default=0); cps.add_argument("--reps", type=int, default=1)
+    cps.add_argument("--timeout", type=int, default=60); cps.add_argument("--input", default="")
+    cps.add_argument("--no-assoc", dest="assoc", action="store_false", default=True)
+    for sp in sub.choices.values():
+        if not any("--json" in o.option_strings for o in sp._actions):
+            sp.add_argument("--json", dest="jflag", action="store_true")
+    a = ap.parse_args()
+    a.json = bool(a.json) or bool(getattr(a, "jflag", False))
+    if getattr(a, "cmd", None): a.cmd = [x for x in a.cmd if x != "--"]
+
+    if a.t == "run": sys.exit(run_cmd(a.feature, a.step, a.note, a.record_success, a.cmd, a.json))
+    if a.t == "verify":
+        a.cmd = [x for x in a.cmd if x != "--"]
+        if a.show:
+            verify_show(a.feature or None, a.json); return
+        if not a.feature:
+            print("verify 需要 --feature（功能标识）"); sys.exit(2)
+        sys.exit(verify_run(a.feature, a.claim, a.cmd, a.asserts, a.expect,
+                            a.reps, a.timeout, a.json))
+    if a.t == "protocol":
+        if a.op == "reset": protocol_reset()
+        elif a.op == "add": protocol_add(a.arg1 or "")
+        elif a.op == "del": print("已删除" if protocol_del(int(a.arg1)) else "索引不存在")
+        elif a.op == "set": print("已更新" if protocol_set(int(a.arg1), a.arg2 or "") else "索引不存在")
+        elif a.op == "import": print(f"已导入 {protocol_import(a.arg1)} 条协议（重复行自动跳过）")
+        for i, t in enumerate(protocol()): print(f"{i+1}. {t}")
+        return
+    if a.t == "verify-code":
+        a.cmd = [x for x in a.cmd if x != "--"]
+        sys.exit(verify_code(a.feature, a.claim, a.file, a.asserts, a.expect,
+                             a.reps, a.timeout, a.cmd or None, a.json, False, a.mutates))
+    if a.t == "codepolicy":
+        if a.op == "reset": codepolicy_reset()
+        elif a.op == "import": print(f"已导入 {codepolicy_import(a.arg1)} 条禁令（重复行自动跳过）")
+        for i, t in enumerate(codepolicy()): print(f"{i+1}. {t}")
+        return
+    if a.t == "frag":
+        if a.op == "reset":
+            frag_reset(); print("片段库已清空")
+        elif a.op == "del":
+            print("已删除" if frag_del(a.arg1 or "") else "片段 ID 不存在")
+        elif a.op == "add":
+            code = a.code
+            if not code and a.arg1:
+                code = open(a.arg1, encoding="utf-8").read()
+            try:
+                r = frag_add(a.feature, a.name or (a.arg1 or "片段"), a.need, a.fin, a.fout,
+                             code, a.source, a.probe)
+            except (ValueError, OSError) as e:
+                print("登记失败：" + str(e)); sys.exit(1)
+            tag = {0: "未自检", 1: "自检通过", 2: "自检失败"}[r["probed"]]
+            print(f"已登记 {r['id']} 函数={r['func']} 状态={tag}"
+                  + (f" 输出={r['note']}" if r["note"] else ""))
+        elif a.op == "import":
+            print(f"已导入 {len(frag_import(a.arg1))} 个片段")
+        for f in frag():
+            print(f"{f['id']} [{f['feature']}] {f['name']}  {f['fin'] or '∅'}->{f['fout']}"
+                  f"  {'自检✓' if f['probed'] == 1 else ('自检✗' if f['probed'] == 2 else '未自检')}"
+                  f"  need={f['need']}")
+        return
+    if a.t == "compose":
+        sys.exit(compose(a.feature, a.need, a.goal, a.start, a.max_len, a.allow_unprobed,
+                         a.asserts, a.expect, a.reps, a.timeout, a.json, a.input, a.assoc))
+    if a.t == "match":
+        h = match(a.feature, a.text)
+        if a.json: print(json.dumps(h or {"hit": None}, ensure_ascii=False))
+        elif h:
+            ar = "<-> 跨域联想 " if h.get("cross_domain") else ""
+            print(f"{ar}命中 {h['id']} [{h['kind']}] 来源域={h['feature']} 相似度={h['score']}")
+            print('说明：' + (h['note'] or '（无备注）'))
+        else: print("无命中（新区域，留意）")
+        return
+    if a.t == "compare":
+        res = compare(a.feature, a.a, a.b, a.judge)
+        if a.json: print(json.dumps(res, ensure_ascii=False))
+        else:
+            print("裁决：" + {"a": "A 更好", "b": "B 更好", "tie": "平局"}[res["verdict"]]
+                  + f"（差距={res['margin']}，方法={res['method']}）")
+            print("准则：" + " | ".join(res["principles"]))
+        return
+    if a.t == "contract":
+        if a.op == "reset": contract_reset()
+        elif a.op == "add": contract_add(a.arg1 or "")
+        elif a.op == "del": print("已删除" if contract_del(int(a.arg1)) else "索引不存在")
+        elif a.op == "set": print("已更新" if contract_set(int(a.arg1), a.arg2 or "") else "索引不存在")
+        elif a.op == "import": print(f"已导入 {contract_import(a.arg1)} 条准则（与现有重复的行自动跳过）")
+        for i, t in enumerate(contract()): print(f"{i+1}. {t}")
+        return
+    if a.t == "book":
+        if a.op == "add":
+            i = hashlib.sha1((a.path+a.content).encode()).hexdigest()[:12]
+            cc = db(); cc.execute("INSERT OR REPLACE INTO book VALUES(?,?,?,?)", (i, a.path, a.content, a.tags))
+            cc.commit(); cc.close(); print(f"教材条目已登记：{i} {a.path}")
+        else:
+            cc = db()
+            for (i, path, content, tags) in cc.execute("SELECT id,path,content,tags FROM book").fetchall():
+                print(f"[{i}] {path} ({tags})\n    {content}")
+            cc.close()
+        return
+    if a.t == "import":
+        import_file(a.path, a.feature, a.auto_feature, a.dry_run, a.json); return
+    if a.t == "stats": stats(a.json); return
+    if a.t == "drive": drive(a.json); return
+    if a.t == "doctor": doctor(a.json); return
+    if a.t == "export": export(a.format, a.out)
+
+if __name__ == "__main__":
+    main()

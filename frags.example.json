@@ -1,0 +1,39 @@
+[
+  {
+    "feature": "代码/表格",
+    "name": "读文本并按行拆分",
+    "need": "读取 文本 分行 表格",
+    "fin": "str",
+    "fout": "list[str]",
+    "source": "Path(sys.argv[1]).read_text(encoding=\"utf-8\")",
+    "probe": "'a\\nb'",
+    "code": "import sys\nfrom pathlib import Path\n\n\ndef split_lines(text: str) -> list[str]:\n    return [x for x in text.splitlines() if x.strip()]\n"
+  },
+  {
+    "feature": "代码/表格",
+    "name": "按逗号拆列",
+    "need": "表格 分行 拆分 列",
+    "fin": "list[str]",
+    "fout": "list[list[str]]",
+    "probe": "['a,b']",
+    "code": "def to_rows(lines: list[str]) -> list[list[str]]:\n    return [line.split(\",\") for line in lines]\n"
+  },
+  {
+    "feature": "代码/表格",
+    "name": "统计行列数",
+    "need": "统计 行数 列数",
+    "fin": "list[list[str]]",
+    "fout": "dict",
+    "probe": "[['a', 'b']]",
+    "code": "def count_rows(rows: list[list[str]]) -> dict:\n    return {\"rows\": len(rows), \"cols\": len(rows[0]) if rows else 0}\n"
+  },
+  {
+    "feature": "代码/表格",
+    "name": "输出 JSON",
+    "need": "输出 json 文本",
+    "fin": "dict",
+    "fout": "str",
+    "probe": "{'rows': 1}",
+    "code": "import json\n\n\ndef emit_json(obj: dict) -> str:\n    return json.dumps(obj, ensure_ascii=False)\n"
+  }
+]

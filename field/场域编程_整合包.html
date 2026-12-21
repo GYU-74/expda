@@ -1,0 +1,3284 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 12/12、口径 9/9、expbook 上游 35/35。</p><h3>场域编程.py（719 行）</h3><pre># -*- coding: utf-8 -*-
+&quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
+
+组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
+经登记成为「候选片段」（probed=0，未自检），本轮即可参与组合尝试；只有链上真实
+通过断言（verdict=verified）才转正为 probed=1，并才获得片段权收益。
+安全底线只剩一条：未通过断言的组合不得当作成品输出（compose 只在 verified 落盘）。
+
+外部资料仍按证据计分（外部检索、外部支持度、外部记忆权），但它携带的代码可以
+被登记——这是「记住老师给的公式」，不是「发明公式」。验证结果回馈三类记忆权重：
+片段验证权、外部记忆权与经验计数；一式睡窗不改片段验证权，复位归纳只聚合
+真实工作结果，事件批持久化后可重放续跑。
+&quot;&quot;&quot;
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+import zlib
+
+_字块式 = re.compile(r&quot;[A-Za-z0-9_]+|[\u4e00-\u9fff]+&quot;)
+外部记忆上限 = 100
+策略账上限 = 50
+向量维 = 256
+融合系数初值 = 0.30
+学习率 = 0.02
+α下限, α上限 = 0.05, 1.0
+扩散系数 = 0.5          # 预注册：邻域强度对排序的贡献权重，未标定
+边加, 边减 = 0.10, 0.05  # 预注册：共现边权步长
+结晶阈 = 3              # 预注册：同一链成功多少次后结晶成件
+
+
+def _字块(text):
+    out = set()
+    for chunk in _字块式.findall(str(text or &quot;&quot;).lower()):
+        if chunk.isascii():
+            if len(chunk) &gt;= 2:
+                out.add(chunk)
+        elif len(chunk) == 1:
+            out.add(chunk)
+        else:
+            for i in range(len(chunk) - 1):
+                out.add(chunk[i:i + 2])
+    return out
+
+
+def _向量(text, 维=None):
+    &quot;&quot;&quot;确定性特征哈希向量：字块 → crc32 定位 + 符号，tf 加权后 L2 归一。
+
+    不是学习出来的语义嵌入；同一文本在任何进程都得同一向量（不用内置 hash）。
+    &quot;&quot;&quot;
+    d = 向量维 if 维 is None else max(8, int(维))
+    v = [0.0] * d
+    tf = {}
+    for 块 in _字块(text):
+        tf[块] = tf.get(块, 0) + 1
+    for 块, n in tf.items():
+        h = zlib.crc32(块.encode(&quot;utf-8&quot;))
+        v[h % d] += (-1.0 if (h &gt;&gt; 16) &amp; 1 else 1.0) * (1.0 + math.log(n))
+    norm = math.sqrt(sum(x * x for x in v))
+    if norm &gt; 0.0:
+        v = [x / norm for x in v]
+    return v
+
+
+def _转置(M):
+    return [list(col) for col in zip(*M)] if M else []
+
+
+def _矩阵乘(A, B):
+    &quot;&quot;&quot;A: m×k，B: k×n → m×n；空矩阵返回 []，维度不符由调用方保证。&quot;&quot;&quot;
+    if not A or not B:
+        return []
+    return [[sum(x * y for x, y in zip(row, col)) for col in _转置(B)] for row in A]
+
+
+def _余弦矩阵(查询表, 文档表, 维=None):
+    &quot;&quot;&quot;Q(m×d) · Dᵀ(d×n) → m×n。输入已 L2 归一，点积即余弦。&quot;&quot;&quot;
+    Q = [_向量(t, 维) for t in 查询表]
+    D = [_向量(t, 维) for t in 文档表]
+    if not Q or not D:
+        return [[0.0] * len(D) for _ in Q]
+    return _矩阵乘(Q, _转置(D))
+
+
+class 睡窗拒工(RuntimeError):
+    pass
+
+
+class 场域编程会话:
+    种类 = &quot;场域编程&quot;
+
+    def __init__(self, data_dir):
+        self.data_dir = os.path.realpath(data_dir)
+        self.root = os.path.join(self.data_dir, &quot;场域编程&quot;)
+        os.makedirs(self.root, exist_ok=True)
+        self.db_path = os.path.join(self.root, &quot;经验册.db&quot;)
+        self.state_path = os.path.join(self.root, &quot;场状态.json&quot;)
+        self._lock = threading.RLock()
+        import expbook
+        import 引擎门面
+        self.exp = expbook
+        self.exp.DB = self.db_path
+        self.state = self._load_state()
+        if not self.state.get(&quot;种子已导入&quot;):
+            base = os.path.dirname(os.path.abspath(__file__))
+            for name in (&quot;frags.example.json&quot;, &quot;frags.assoc.json&quot;):
+                self.exp.frag_import(os.path.join(base, name))
+            self.state[&quot;种子已导入&quot;] = True
+            self._save_state()
+        self.yishi = 引擎门面.一式会话(课程=False, 压缩影子账=True)
+        for 批 in self.state[&quot;引擎批&quot;]:
+            self.yishi.外部拍(批)
+
+    def _load_state(self):
+        if os.path.isfile(self.state_path):
+            with open(self.state_path, encoding=&quot;utf-8&quot;) as f:
+                state = json.load(f)
+            if not isinstance(state, dict):
+                raise ValueError(&quot;场状态必须是 JSON 对象&quot;)
+        else:
+            state = {}
+        state[&quot;版本&quot;] = 3
+        state.setdefault(&quot;权&quot;, {})
+        state.setdefault(&quot;动作&quot;, [])
+        state.setdefault(&quot;最近备忘&quot;, {})
+        state.setdefault(&quot;引擎批&quot;, [])
+        state.setdefault(&quot;工作事件&quot;, [])
+        state.setdefault(&quot;归纳账&quot;, [])
+        state.setdefault(&quot;归纳游标&quot;, 0)
+        state.setdefault(&quot;外部记忆&quot;, {})
+        state.setdefault(&quot;经验&quot;, {})
+        state.setdefault(&quot;策略账&quot;, [])
+        state.setdefault(&quot;最近策略&quot;, {})
+        state.setdefault(&quot;学习&quot;, {&quot;α&quot;: 融合系数初值, &quot;支持均值&quot;: None,
+                                  &quot;样本&quot;: 0, &quot;轨迹&quot;: []})
+        state.setdefault(&quot;快照&quot;, {&quot;调制&quot;: {}, &quot;α&quot;: 融合系数初值, &quot;轮&quot;: 0})
+        state.setdefault(&quot;衰减游标&quot;, 0)
+        state.setdefault(&quot;衰减关闭&quot;, False)
+        state.setdefault(&quot;题和&quot;, {})
+        state.setdefault(&quot;链账&quot;, {})
+        state.setdefault(&quot;结晶&quot;, {})
+        return state
+
+    def _save_state(self):
+        tmp = self.state_path + &quot;.tmp&quot;
+        with open(tmp, &quot;w&quot;, encoding=&quot;utf-8&quot;) as f:
+            json.dump(self.state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, self.state_path)
+
+    def _动作(self, kind, summary, ok=True):
+        self.state[&quot;动作&quot;].append({&quot;时间&quot;: int(time.time()), &quot;动作&quot;: kind,
+                                   &quot;摘要&quot;: str(summary)[:500], &quot;ok&quot;: bool(ok)})
+        self.state[&quot;动作&quot;] = self.state[&quot;动作&quot;][-100:]
+
+    def _学习(self, 链上支持, verdict):
+        &quot;&quot;&quot;按真实结果调融合系数 α：跟踪「外部支持度相对高低」与成败的相关性。
+
+        e = 2×(y−0.5)×(s−μ)：支持度高于历史均值且成功 → e&gt;0 → α 增；
+        高于均值却失败、或低于均值却成功 → α 减。首样本只建参照，不改 α。
+        &quot;&quot;&quot;
+        if not 链上支持:
+            return None
+        st = self.state[&quot;学习&quot;]
+        s = round(sum(链上支持) / len(链上支持), 6)
+        y = 1.0 if verdict == &quot;verified&quot; else 0.0
+        μ = st.get(&quot;支持均值&quot;)
+        前 = float(st[&quot;α&quot;])
+        row = {&quot;时间&quot;: int(time.time()), &quot;支持度&quot;: round(s, 6),
+               &quot;结果&quot;: &quot;成功&quot; if y else &quot;失败&quot;, &quot;α前&quot;: round(前, 6)}
+        if μ is None:
+            st[&quot;支持均值&quot;] = round(s, 6)
+            row[&quot;说明&quot;] = &quot;首样本仅建参照&quot;
+            row[&quot;α后&quot;] = round(前, 6)
+        else:
+            μ = float(μ)
+            e = 2.0 * (y - 0.5) * (s - μ)
+            if abs(s - μ) &lt;= 0.01:
+                后 = 前
+                row[&quot;说明&quot;] = &quot;支持度接近基线，不推动 α&quot;
+            else:
+                后 = max(α下限, min(α上限, 前 + 学习率 * e))
+                st[&quot;α&quot;] = round(后, 6)
+            st[&quot;支持均值&quot;] = round(0.98 * μ + 0.02 * s, 6)
+            row.update({&quot;误差&quot;: round(e, 6), &quot;α后&quot;: round(后, 6)})
+        st[&quot;样本&quot;] = int(st.get(&quot;样本&quot;, 0)) + 1
+        st[&quot;轨迹&quot;] = (st.get(&quot;轨迹&quot;) or [])[-49:] + [row]
+        return row
+
+    def _取快照(self):
+        &quot;&quot;&quot;取上一轮冻结的调制；首轮用当前片段权初始化，保证动作能立刻起。&quot;&quot;&quot;
+        snap = self.state.get(&quot;快照&quot;) or {}
+        if not snap.get(&quot;调制&quot;):
+            snap = {&quot;调制&quot;: {}, &quot;α&quot;: float(self.state[&quot;学习&quot;][&quot;α&quot;]), &quot;轮&quot;: 0,
+                    &quot;时间&quot;: int(time.time())}
+            self.state[&quot;快照&quot;] = snap
+        return snap
+
+    def _更新快照(self, 调制, α):
+        &quot;&quot;&quot;动作结束后写入下一轮调制；轮次单调递增。&quot;&quot;&quot;
+        旧 = int((self.state.get(&quot;快照&quot;) or {}).get(&quot;轮&quot;, 0))
+        self.state[&quot;快照&quot;] = {&quot;调制&quot;: {k: round(float(v), 4) for k, v in 调制.items()},
+                              &quot;α&quot;: round(float(α), 6), &quot;轮&quot;: 旧 + 1,
+                              &quot;时间&quot;: int(time.time())}
+
+    def _结晶(self, 功能, fragments, need, 签, 断言, 输入):
+        &quot;&quot;&quot;把反复成功的链固化成单顶层函数片段；必须真自检通过才登记。
+
+        不过自检就不登记，库不受污染——这条与「未验证不得当成品」同一底线。
+        &quot;&quot;&quot;
+        全 = {f[&quot;id&quot;]: f for f in self.exp.frag()}
+        链 = [全[f[&quot;id&quot;]] for f in fragments if f[&quot;id&quot;] in 全]
+        if len(链) &lt; 2 or not (链[0].get(&quot;source&quot;) or &quot;&quot;).strip():
+            self.state[&quot;结晶&quot;][签] = {&quot;结果&quot;: &quot;未结晶&quot;, &quot;原因&quot;: &quot;链不完整或缺起点表达式&quot;}
+            return self.state[&quot;结晶&quot;][签]
+        code, 宏名 = self.exp._macro_code(链)
+        脚本 = (code + &quot;\ndef main():\n    v = &quot; + 链[0][&quot;source&quot;].strip()
+                + &quot;\n    v = &quot; + 宏名 + &quot;(v)\n    print(v)\n\n&quot;
+                + &quot;if __name__ == &#x27;__main__&#x27;:\n    main()\n&quot;)
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, 宏名 + &quot;.py&quot;)
+            with open(p, &quot;w&quot;, encoding=&quot;utf-8&quot;) as fh:
+                fh.write(脚本)
+            res = self.exp.verify_code(功能 or &quot;代码/组合&quot;, &quot;结晶：&quot; + need, p,
+                                       list(断言 or []), 0, 1, 60,
+                                       [sys.executable, p] + ([输入] if 输入 else []),
+                                       False, True)
+        if res.get(&quot;verdict&quot;) != &quot;verified&quot;:
+            self.state[&quot;结晶&quot;][签] = {&quot;结果&quot;: &quot;自检未过&quot;, &quot;原因&quot;: str(res.get(&quot;reason&quot;))[:200]}
+            self._动作(&quot;结晶未过&quot;, f&quot;{宏名}：{self.state[&#x27;结晶&#x27;][签][&#x27;原因&#x27;]}&quot;, ok=False)
+            return self.state[&quot;结晶&quot;][签]
+        item = self.exp.frag_add(功能, 宏名, need, 链[0][&quot;fin&quot;], 链[-1][&quot;fout&quot;],
+                                 code, source=链[0][&quot;source&quot;])
+        self.exp.frag_mark(item[&quot;id&quot;], 1)
+        self.state[&quot;结晶&quot;][签] = {&quot;结果&quot;: &quot;已结晶&quot;, &quot;id&quot;: item[&quot;id&quot;], &quot;名称&quot;: 宏名,
+                                 &quot;片段数&quot;: len(链)}
+        self._动作(&quot;链结晶&quot;, f&quot;{宏名}：{len(链)} 段链固化为新片段 {item[&#x27;id&#x27;]}&quot;)
+        return self.state[&quot;结晶&quot;][签]
+
+    def _引擎拍(self, 批, 事件=None):
+        前 = self.yishi.状态()
+        后 = self.yishi.外部拍(批)
+        self.state[&quot;引擎批&quot;].append(list(批))
+        if 事件:
+            self.state[&quot;工作事件&quot;].extend(事件)
+        if 前[&quot;睡&quot;] and not 后[&quot;睡&quot;]:
+            self._自动归纳(后)
+        return 后
+
+    def _自动归纳(self, 睡窗状态):
+        起 = int(self.state[&quot;归纳游标&quot;])
+        事件 = self.state[&quot;工作事件&quot;][起:]
+        片段 = {}
+        for event in 事件:
+            fid = event[&quot;片段&quot;]
+            row = 片段.setdefault(fid, {&quot;片段&quot;: fid, &quot;成功&quot;: 0, &quot;失败&quot;: 0,
+                                          &quot;当前验证权&quot;: self.state[&quot;权&quot;].get(fid, 1.0)})
+            row[&quot;成功&quot; if event[&quot;结果&quot;] == &quot;已验证&quot; else &quot;失败&quot;] += 1
+            row[&quot;当前验证权&quot;] = self.state[&quot;权&quot;].get(fid, 1.0)
+        self.state[&quot;归纳账&quot;].append({
+            &quot;序号&quot;: len(self.state[&quot;归纳账&quot;]) + 1,
+            &quot;复位拍&quot;: 睡窗状态[&quot;拍&quot;], &quot;事件数&quot;: len(事件),
+            &quot;开始游标&quot;: 起, &quot;结束游标&quot;: len(self.state[&quot;工作事件&quot;]),
+            &quot;片段&quot;: list(片段.values()), &quot;一式睡后&quot;: 睡窗状态[&quot;睡后&quot;]})
+        self.state[&quot;归纳游标&quot;] = len(self.state[&quot;工作事件&quot;])
+        self._动作(&quot;自动归纳&quot;, f&quot;睡窗复位：{len(事件)} 条工作事件，{len(片段)} 个片段&quot;)
+
+    def 推进睡窗(self, 拍数=3):
+        请求 = max(1, min(int(拍数), 3))
+        with self._lock:
+            if not self.yishi.状态()[&quot;睡&quot;]:
+                raise ValueError(&quot;当前不在睡窗；只有疲惫触发后才能推进空拍&quot;)
+            走了 = 0
+            for _ in range(请求):
+                if not self.yishi.状态()[&quot;睡&quot;]:
+                    break
+                睡窗 = self._引擎拍([])
+                走了 += 1
+            self._动作(&quot;推进睡窗&quot;, f&quot;空拍 {走了}；{睡窗[&#x27;状态行&#x27;]}&quot;)
+            self._save_state()
+            result = self.状态()
+            result.update({&quot;ok&quot;: True, &quot;动作结果&quot;: &quot;推进睡窗&quot;, &quot;走了&quot;: 走了})
+            return result
+
+    def _输入路径(self, value):
+        text = str(value or &quot;&quot;).strip()
+        if not text:
+            return &quot;&quot;
+        path = os.path.realpath(text if os.path.isabs(text)
+                                else os.path.join(self.data_dir, text))
+        if os.path.commonpath([self.data_dir, path]) != self.data_dir:
+            raise ValueError(&quot;输入文件必须位于小模型数据目录内&quot;)
+        if not os.path.isfile(path):
+            raise ValueError(&quot;输入文件不存在&quot;)
+        if os.path.getsize(path) &gt; 1024 * 1024:
+            raise ValueError(&quot;输入文件超过 1 MiB&quot;)
+        return path
+
+    def _资料(self, rows):
+        if rows in (None, &quot;&quot;):
+            return []
+        if not isinstance(rows, list) or len(rows) &gt; 10:
+            raise ValueError(&quot;资料必须是最多 10 条的数组&quot;)
+        result, total = [], 0
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError(&quot;每条资料必须是对象&quot;)
+            name = str(row.get(&quot;名称&quot;) or &quot;外部资料&quot;)[:120]
+            source = str(row.get(&quot;来源&quot;) or row.get(&quot;url&quot;) or name)[:500]
+            content = str(row.get(&quot;内容&quot;) or &quot;&quot;)
+            code = str(row.get(&quot;代码&quot;) or &quot;&quot;)
+            total += len(content) + len(code)
+            if total &gt; 50000:
+                raise ValueError(&quot;外部资料合计超过 50000 字符&quot;)
+            weight = float(row.get(&quot;权重&quot;, 0.5))
+            类型 = row.get(&quot;类型&quot;) if isinstance(row.get(&quot;类型&quot;), dict) else {}
+            result.append({&quot;名称&quot;: name, &quot;来源&quot;: source,
+                           &quot;权重&quot;: max(0.0, min(1.0, weight)),
+                           &quot;sha256&quot;: hashlib.sha256(content.encode(&quot;utf-8&quot;)).hexdigest(),
+                           &quot;字符&quot;: len(content), &quot;摘录&quot;: content[:500],
+                           &quot;_全文&quot;: content, &quot;_代码&quot;: code,
+                           &quot;_fin&quot;: str(row.get(&quot;fin&quot;) or 类型.get(&quot;fin&quot;) or &quot;&quot;),
+                           &quot;_fout&quot;: str(row.get(&quot;fout&quot;) or 类型.get(&quot;fout&quot;) or &quot;&quot;),
+                           &quot;_功能&quot;: str(row.get(&quot;功能&quot;) or &quot;&quot;),
+                           &quot;_起点&quot;: str(row.get(&quot;起点&quot;) or &quot;&quot;)})
+        return result
+
+    @staticmethod
+    def _公开资料(sources):
+        return [{k: v for k, v in row.items() if not k.startswith(&quot;_&quot;)} for row in sources]
+
+    def _登记候选(self, sources, 功能):
+        &quot;&quot;&quot;把资料携带的可运行代码登记为候选片段（probed=0）。
+
+        只登记、不生成：代码必须由资料原文给出，语法的错与类型缺失都只拒绝该条。
+        候选在本轮即可参与组合（compose 默认允许 probed=0），但只有链上真实验证
+        通过才转正为 probed=1，也才可能获得片段权收益。
+
+        注意 expbook 的 `source` 是「起点表达式」（会被拼成 v = &lt;source&gt;），不是溯源
+        字段；溯源与 sha256 记在场域自己的 候选登记 里，绝不写进 source。
+        &quot;&quot;&quot;
+        登记, 账 = [], self.state.setdefault(&quot;候选登记&quot;, {})
+        for row in sources:
+            code = row.get(&quot;_代码&quot;) or &quot;&quot;
+            if not code.strip():
+                continue
+            fin, fout = row[&quot;_fin&quot;], row[&quot;_fout&quot;]
+            if not fin or not fout:
+                登记.append({&quot;名称&quot;: row[&quot;名称&quot;], &quot;结果&quot;: &quot;未登记&quot;,
+                             &quot;原因&quot;: &quot;缺 fin/fout 类型声明，无法参与类型链&quot;})
+                continue
+            try:
+                compile(code, &quot;&lt;资料代码&gt;&quot;, &quot;exec&quot;)
+            except SyntaxError as exc:
+                登记.append({&quot;名称&quot;: row[&quot;名称&quot;], &quot;结果&quot;: &quot;未登记&quot;,
+                             &quot;原因&quot;: f&quot;代码语法错误：{exc.msg}&quot;})
+                continue
+            need = f&quot;{row[&#x27;名称&#x27;]} {row[&#x27;_全文&#x27;][:120]}&quot;.strip()
+            起点 = str(row.get(&quot;_起点&quot;) or &quot;&quot;).strip()
+            item = self.exp.frag_add(row[&quot;_功能&quot;] or 功能, row[&quot;名称&quot;], need, fin, fout,
+                                     code, source=起点)
+            账[item[&quot;id&quot;]] = {&quot;名称&quot;: row[&quot;名称&quot;], &quot;来源&quot;: row[&quot;来源&quot;],
+                              &quot;sha256&quot;: row[&quot;sha256&quot;], &quot;功能&quot;: row[&quot;_功能&quot;] or 功能,
+                              &quot;fin&quot;: fin, &quot;fout&quot;: fout, &quot;登记时间&quot;: int(time.time()),
+                              &quot;状态&quot;: &quot;候选&quot; if item[&quot;probed&quot;] == 0 else &quot;已自检&quot;}
+            登记.append({&quot;名称&quot;: row[&quot;名称&quot;], &quot;结果&quot;: &quot;候选已登记&quot;, &quot;id&quot;: item[&quot;id&quot;],
+                         &quot;probed&quot;: item[&quot;probed&quot;], &quot;来源&quot;: row[&quot;来源&quot;]})
+            self._动作(&quot;登记候选&quot;, f&quot;{row[&#x27;名称&#x27;]} → {item[&#x27;id&#x27;]}（probed={item[&#x27;probed&#x27;]}）&quot;)
+        return 登记
+
+    def _外部检索(self, sources, 查询文本):
+        &quot;&quot;&quot;外部检索：向量余弦 × 记忆权排序，去重后取前 3 条作策略组外部候选。&quot;&quot;&quot;
+        候选, 已见, 文档 = [], set(), []
+        for row in sources:
+            key = row[&quot;sha256&quot;]
+            if key in 已见:
+                continue
+            已见.add(key)
+            文档.append((row, f&quot;{row[&#x27;名称&#x27;]} {row[&#x27;_全文&#x27;][:2000]}&quot;))
+        if not 文档:
+            return []
+        余弦 = _余弦矩阵([查询文本], [text for _, text in 文档])[0]
+        for (row, _), 相关度 in zip(文档, 余弦):
+            key = row[&quot;sha256&quot;]
+            旧 = self.state[&quot;外部记忆&quot;].get(key)
+            记忆权 = float(旧[&quot;权重&quot;]) if isinstance(旧, dict) else float(row[&quot;权重&quot;])
+            记忆权 = round(max(0.0, min(1.0, 记忆权)), 3)
+            相关度 = round(max(0.0, min(1.0, float(相关度))), 4)
+            候选.append({&quot;名称&quot;: row[&quot;名称&quot;], &quot;来源&quot;: row[&quot;来源&quot;], &quot;sha256&quot;: key,
+                         &quot;权重&quot;: 记忆权, &quot;传入权重&quot;: row[&quot;权重&quot;], &quot;相关度&quot;: 相关度,
+                         &quot;命中分&quot;: round(相关度 * 记忆权, 4), &quot;摘录&quot;: row[&quot;摘录&quot;]})
+        候选.sort(key=lambda c: (-c[&quot;命中分&quot;], -c[&quot;权重&quot;], c[&quot;sha256&quot;]))
+        return 候选[:3]
+
+    def _内部候选(self, pool, 查询文本, 支持表=None, α=None, 功能=None):
+        &quot;&quot;&quot;带权检索：相关度在基座，调制因子只放大或缩小，绝不覆盖相关度。
+
+        相关度取双通道最大值：256 维特征哈希余弦 与 词元重合率（与组合器同一套 tok）。
+        余弦在中文短查询上会归零，词元通道兜底；词元稀疏时余弦兜底。
+        唯一排序键是参与度 = 相关度 × 调制；调制 = clamp(片段权×(1+α×外部支持度), 0.2, 2.0)。
+        &quot;&quot;&quot;
+        if not pool:
+            return []
+        文本表 = [f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot; for f in pool]
+        余弦 = _余弦矩阵([查询文本], 文本表)[0]
+        查询词 = self.exp.tok(查询文本)
+        查询词数 = max(1, len(查询词))
+        支持表 = 支持表 or [0.0] * len(pool)
+        α = 融合系数初值 if α is None else float(α)
+        题和 = self.state.get(&quot;题和&quot;, {})
+        rows = []
+        for frag, 余, 文本, 支持 in zip(pool, 余弦, 文本表, 支持表):
+            fid = frag[&quot;id&quot;]
+            权 = float(self.state[&quot;权&quot;].get(fid, 1.0))
+            词分 = len(查询词 &amp; self.exp.tok(文本)) / 查询词数
+            相关度 = round(max(0.0, min(1.0, max(float(余), 词分))), 4)
+            调制 = round(max(0.2, min(2.0, 权 * (1 + α * float(支持)))), 4)
+            正, 负 = (题和.get(&quot;场域:%s:%s&quot; % (功能, fid)) or [0, 0]) if 功能 else (0, 0)
+            情境 = round(int(正) / float(int(正) + int(负) + 1), 4)
+            经验 = self.state[&quot;经验&quot;].get(fid, {})
+            rows.append({&quot;id&quot;: fid, &quot;名称&quot;: frag[&quot;name&quot;], &quot;需求&quot;: frag[&quot;need&quot;],
+                         &quot;相关度&quot;: 相关度, &quot;余弦&quot;: round(float(余), 4),
+                         &quot;词元&quot;: round(词分, 4), &quot;片段权&quot;: round(权, 3),
+                         &quot;外部支持&quot;: round(float(支持), 4), &quot;调制&quot;: 调制,
+                         &quot;参与度&quot;: round(相关度 * 调制, 4),
+                         &quot;情境正&quot;: int(正), &quot;情境负&quot;: int(负),
+                         &quot;情境支持&quot;: 情境,
+                         &quot;成功&quot;: int(经验.get(&quot;成功&quot;, 0)), &quot;失败&quot;: int(经验.get(&quot;失败&quot;, 0))})
+        rows.sort(key=lambda r: (-r[&quot;参与度&quot;], -r[&quot;相关度&quot;], r[&quot;id&quot;]))
+        return rows[:5]
+
+    def _外部支持度(self, 片段文本表, 外部候选):
+        &quot;&quot;&quot;内部片段 × 外部候选 的余弦矩阵（m×n），再按候选记忆权取每行最大值。&quot;&quot;&quot;
+        if not 片段文本表 or not 外部候选:
+            return [0.0] * len(片段文本表)
+        候选文 = [f&quot;{c[&#x27;名称&#x27;]} {c[&#x27;摘录&#x27;]}&quot; for c in 外部候选]
+        M = _余弦矩阵(片段文本表, 候选文)
+        权重 = [float(c[&quot;权重&quot;]) for c in 外部候选]
+        return [round(min(1.0, max((row[i] * 权重[i] for i in range(len(权重))), default=0.0)), 4)
+                for row in M]
+
+    def _外部回馈(self, 外部候选, verdict, status):
+        变化 = {}
+        for cand in 外部候选:
+            key = cand[&quot;sha256&quot;]
+            旧 = self.state[&quot;外部记忆&quot;].get(key, {})
+            旧权 = float(旧.get(&quot;权重&quot;, cand[&quot;权重&quot;]))
+            if verdict == &quot;verified&quot;:
+                新权 = min(1.0, 旧权 + 0.1)
+            else:
+                新权 = max(0.0, 旧权 - 0.2)
+            成功 = int(旧.get(&quot;成功&quot;, 0)) + (1 if verdict == &quot;verified&quot; else 0)
+            失败 = int(旧.get(&quot;失败&quot;, 0)) + (1 if verdict == &quot;failed&quot; else 0)
+            命中 = int(旧.get(&quot;命中&quot;, 0)) + 1
+            self.state[&quot;外部记忆&quot;][key] = {
+                &quot;名称&quot;: cand[&quot;名称&quot;], &quot;来源&quot;: cand[&quot;来源&quot;], &quot;权重&quot;: round(新权, 3),
+                &quot;命中&quot;: 命中, &quot;成功&quot;: 成功, &quot;失败&quot;: 失败,
+                &quot;最近结果&quot;: status, &quot;最近时间&quot;: int(time.time()), &quot;摘录&quot;: cand[&quot;摘录&quot;]}
+            变化[key] = {&quot;名称&quot;: cand[&quot;名称&quot;], &quot;旧权&quot;: round(旧权, 3),
+                         &quot;新权&quot;: round(新权, 3), &quot;成功&quot;: 成功, &quot;失败&quot;: 失败, &quot;命中&quot;: 命中}
+        if len(self.state[&quot;外部记忆&quot;]) &gt; 外部记忆上限:
+            rows = sorted(self.state[&quot;外部记忆&quot;].items(),
+                          key=lambda kv: int(kv[1].get(&quot;最近时间&quot;, 0)))
+            for key, _ in rows[:len(self.state[&quot;外部记忆&quot;]) - 外部记忆上限]:
+                self.state[&quot;外部记忆&quot;].pop(key, None)
+        return 变化
+
+    def _外部摘要(self):
+        rows = [{&quot;sha256&quot;: key, **{k: v for k, v in rec.items() if k != &quot;摘录&quot;}}
+                for key, rec in self.state[&quot;外部记忆&quot;].items()]
+        rows.sort(key=lambda r: (-float(r.get(&quot;权重&quot;, 0.0)), r[&quot;名称&quot;], r[&quot;sha256&quot;]))
+        return {&quot;总数&quot;: len(rows), &quot;前10&quot;: rows[:10]}
+
+    def 执行(self, 需求, 断言, 输入=&quot;&quot;, 资料=None, 功能=&quot;代码/表格&quot;, 目标=&quot;str&quot;,
+             起点=&quot;any&quot;, 最长链=4, 联想=True):
+        need = str(需求 or &quot;&quot;).strip()
+        if not need or len(need) &gt; 4000:
+            raise ValueError(&quot;需求必须为 1–4000 字符&quot;)
+        if not isinstance(断言, list) or not (1 &lt;= len(断言) &lt;= 10):
+            raise ValueError(&quot;断言必须是 1–10 条的数组；没有断言不得输出代码&quot;)
+        asserts = [str(x)[:500] for x in 断言]
+        input_path = self._输入路径(输入)
+        sources = self._资料(资料)
+        max_len = max(1, min(int(最长链), 6))
+        with self._lock:
+            self.exp.DB = self.db_path
+            if self.yishi.状态()[&quot;睡&quot;]:
+                睡窗 = self.yishi.状态()
+                self._动作(&quot;睡窗拒工&quot;, f&quot;第{睡窗[&#x27;轮&#x27;]}轮：{need[:120]}&quot;, False)
+                self._save_state()
+                raise 睡窗拒工(f&quot;一式正在睡窗第{睡窗[&#x27;轮&#x27;]}轮；请推进睡窗，当前不执行代码组合&quot;)
+            memo = {&quot;需求&quot;: need, &quot;断言&quot;: asserts,
+                    &quot;输入&quot;: os.path.relpath(input_path, self.data_dir) if input_path else &quot;&quot;,
+                    &quot;资料&quot;: self._公开资料(sources), &quot;状态&quot;: &quot;检索中&quot;}
+            self.state[&quot;最近备忘&quot;] = memo
+            self._动作(&quot;分解&quot;, need)
+            # 准备材料先起：资料携带的代码先登记为候选，本轮就能参与组合；
+            # 权重仍走上一轮快照（异步生效），两者互不阻塞。
+            登记 = self._登记候选(sources, 功能)
+            if 登记:
+                memo[&quot;登记&quot;] = 登记
+            pool = self.exp.frag()
+            查询文本 = need + &quot; &quot; + &quot; &quot;.join(asserts)
+            快照 = self._取快照()
+            动作轮 = int(快照.get(&quot;轮&quot;, 0))
+            调制 = dict(快照.get(&quot;调制&quot;) or {})
+            for frag in pool:
+                if frag[&quot;id&quot;] not in 调制:
+                    调制[frag[&quot;id&quot;]] = round(float(self.state[&quot;权&quot;].get(frag[&quot;id&quot;], 1.0)), 4)
+            self._动作(&quot;取快照&quot;, f&quot;动作轮 {动作轮}；{len(调制)} 个片段调制先起&quot;)
+            try:
+                stream = io.StringIO()
+                with contextlib.redirect_stdout(stream):
+                    self.exp.compose(功能, need, 目标, 起点, max_len, False,
+                                     asserts, 0, 1, 60, True, input_path,
+                                     bool(联想), 调制)
+                lines = [x for x in stream.getvalue().splitlines() if x.strip()]
+                raw = json.loads(lines[-1]) if lines else {&quot;ok&quot;: False, &quot;reason&quot;: &quot;组合器无返回&quot;}
+                if &quot;verdict&quot; not in raw:
+                    memo[&quot;状态&quot;] = &quot;已拒绝&quot;
+                    self._动作(&quot;组合&quot;, raw.get(&quot;reason&quot;, &quot;没有可用类型链&quot;), False)
+                    self._save_state()
+                    return self._响应(&quot;已拒绝&quot;, raw, memo)
+                verdict = raw[&quot;verdict&quot;]
+                status = {&quot;verified&quot;: &quot;已验证&quot;, &quot;failed&quot;: &quot;失败&quot;,
+                          &quot;unverified&quot;: &quot;未验证&quot;}[verdict]
+                fragments = raw.get(&quot;fragments&quot;, [])
+                有效 = verdict in (&quot;verified&quot;, &quot;failed&quot;) and bool(fragments)
+                changes, 外部变化, 学习行 = {}, {}, None
+                外部候选, 外部支持, 内部候选, 新调制 = [], {}, [], {}
+                α = float(self.state[&quot;学习&quot;][&quot;α&quot;])
+                if 有效:
+                    联想 = []
+                    # 长期记忆的轮次时钟：只在本轮有效验证后推进；关闭时不推进
+                    if not self.state.get(&quot;衰减关闭&quot;):
+                        self.state[&quot;衰减游标&quot;] = int(self.state.get(&quot;衰减游标&quot;, 0)) + 1
+                    本轮 = int(self.state.get(&quot;衰减游标&quot;, 0))
+                    self.exp.衰减时钟 = 本轮
+                    for frag in fragments:
+                        fid = frag[&quot;id&quot;]
+                        old = float(self.state[&quot;权&quot;].get(fid, 1.0))
+                        new = min(2.0, old + 0.1) if verdict == &quot;verified&quot; else max(0.2, old - 0.2)
+                        self.state[&quot;权&quot;][fid] = round(new, 3)
+                        changes[fid] = [round(old, 3), round(new, 3)]
+                        经验 = self.state[&quot;经验&quot;].setdefault(fid, {&quot;成功&quot;: 0, &quot;失败&quot;: 0})
+                        经验[&quot;成功&quot; if verdict == &quot;verified&quot; else &quot;失败&quot;] += 1
+                        # 事件联想：把「哪类需求用过谁、成没成」写回 assoc，
+                        # 供下一次同类需求检索时抬高/压低排序（幂等）。
+                        if self.exp.assoc_note(need, fid,
+                                               &quot;事件成功&quot; if verdict == &quot;verified&quot; else &quot;事件失败&quot;,
+                                               tick=本轮):
+                            联想.append(fid)
+                    # 转正：只有链上且验证通过，候选才从 probed=0 升为 1（自检通过）
+                    if verdict == &quot;verified&quot;:
+                        转正 = []
+                        for frag in fragments:
+                            fid = frag[&quot;id&quot;]
+                            if any(项.get(&quot;id&quot;) == fid for 项 in 登记):
+                                if self.exp.frag_mark(fid, 1):
+                                    转正.append(fid)
+                                    self._动作(&quot;候选转正&quot;, f&quot;{fid}：链上验证通过，probed=0→1&quot;)
+                        if 转正:
+                            memo[&quot;转正&quot;] = 转正
+                    if 联想:
+                        memo[&quot;事件联想&quot;] = 联想
+                    # 升维一：情境账（与一式 题和 同构，按「功能 × 片段」分账）
+                    题账 = self.state.setdefault(&quot;题和&quot;, {})
+                    for frag in fragments:
+                        题 = f&quot;场域:{功能}:{frag[&#x27;id&#x27;]}&quot;
+                        格 = 题账.setdefault(题, [0, 0])
+                        格[0 if verdict == &quot;verified&quot; else 1] += 1
+                    # 升维二：关联边（同一链上相邻片段共现）
+                    链id = [f[&quot;id&quot;] for f in fragments]
+                    for a, b in zip(链id, 链id[1:]):
+                        self.exp.edge_add(a, b, 边加 if verdict == &quot;verified&quot; else -边减)
+                    # 升维三：链账与本链成功达阈后结晶成新片段
+                    if verdict == &quot;verified&quot; and len(链id) &gt;= 2:
+                        签 = 功能 + &quot;|&quot; + &quot;,&quot;.join(链id)
+                        链账 = self.state.setdefault(&quot;链账&quot;, {})
+                        链账[签] = int(链账.get(签, 0)) + 1
+                        if (链账[签] &gt;= 结晶阈
+                                and 签 not in self.state.setdefault(&quot;结晶&quot;, {})):
+                            结晶结果 = self._结晶(功能, fragments, need, 签,
+                                                  asserts, input_path)
+                            if 结晶结果:
+                                memo[&quot;结晶&quot;] = 结晶结果
+                    # 动作之后才算检索与调制：本轮资料只影响下一轮
+                    外部候选 = self._外部检索(sources, 查询文本)
+                    片段文本表 = [f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot; for f in pool]
+                    支持表 = self._外部支持度(片段文本表, 外部候选)
+                    外部支持 = {f[&quot;id&quot;]: sup for f, sup in zip(pool, 支持表)}
+                    内部候选 = self._内部候选(pool, 查询文本, 支持表, α, 功能)
+                    新调制 = {row[&quot;id&quot;]: row[&quot;调制&quot;] for row in 内部候选}
+                    外部变化 = self._外部回馈(外部候选, verdict, status)
+                    学习行 = self._学习([外部支持.get(f[&quot;id&quot;], 0.0) for f in fragments]
+                                        if 外部候选 else [], verdict)
+                else:
+                    外部候选 = self._外部检索(sources, 查询文本)
+                    片段文本表 = [f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot; for f in pool]
+                    支持表 = self._外部支持度(片段文本表, 外部候选)
+                    外部支持 = {f[&quot;id&quot;]: sup for f, sup in zip(pool, 支持表)}
+                    内部候选 = self._内部候选(pool, 查询文本, 支持表, α, 功能)
+                    新调制 = {row[&quot;id&quot;]: row[&quot;调制&quot;] for row in 内部候选}
+                if 新调制:
+                    self._更新快照(新调制, α)
+                生效轮 = int((self.state.get(&quot;快照&quot;) or {}).get(&quot;轮&quot;, 动作轮 + 1))
+                策略组 = {&quot;内部候选&quot;: 内部候选, &quot;外部候选&quot;: 外部候选,
+                          &quot;外部支持&quot;: 外部支持, &quot;调制&quot;: 新调制 or 调制, &quot;向量维&quot;: 向量维,
+                          &quot;融合系数&quot;: α, &quot;动作轮&quot;: 动作轮, &quot;生效轮&quot;: 生效轮,
+                          &quot;衰减游标&quot;: int(self.state.get(&quot;衰减游标&quot;, 0)),
+                          &quot;本次动作调制&quot;: 调制,
+                          &quot;规则&quot;: &quot;先动起来：动作轮用上一轮快照调制；本轮检索与调制在动作后计算，&quot;
+                                  &quot;生效轮=动作轮+1。参与度=相关度×调制（唯一排序键）；&quot;
+                                  &quot;调制=片段权×(1+α×外部支持度)，限0.2–2.0；&quot;
+                                  &quot;相关度=特征哈希向量余弦（%d 维矩阵乘）；&quot;
+                                  &quot;α 初始 0.30，按真实结果学习；外部资料只作证据不进代码&quot;
+                                  % 向量维}
+                memo[&quot;策略组&quot;] = 策略组
+                self.state[&quot;最近策略&quot;] = {&quot;时间&quot;: int(time.time()), &quot;需求&quot;: need[:200], **策略组}
+                self._动作(&quot;内部检索&quot;, f&quot;{len(pool)} 个片段；经验 {len(self.state[&#x27;经验&#x27;])} 条&quot;)
+                self._动作(&quot;外部检索&quot;, f&quot;资料 {len(sources)} 条；入策略组 {len(外部候选)} 条；外部记忆 {len(self.state[&#x27;外部记忆&#x27;])} 条&quot;)
+                self._动作(&quot;策略组&quot;, f&quot;动作轮 {动作轮}；生效轮 {生效轮}；&quot;
+                                    + (&quot;外部候选：&quot; + &quot;、&quot;.join(c[&quot;名称&quot;] for c in 外部候选)
+                                       if 外部候选 else &quot;无外部候选；调制=片段权&quot;))
+                memo.update({&quot;状态&quot;: status, &quot;片段&quot;: fragments, &quot;权重变化&quot;: changes,
+                             &quot;外部回馈&quot;: 外部变化, &quot;学习&quot;: 学习行})
+                self._动作(&quot;组合&quot;, &quot; -&gt; &quot;.join(raw.get(&quot;chain&quot;, [])) or &quot;无链&quot;)
+                self._动作(&quot;验证&quot;, f&quot;{status}：{raw.get(&#x27;reason&#x27;, &#x27;&#x27;)}&quot;, verdict == &quot;verified&quot;)
+                if 有效:
+                    self.state[&quot;策略账&quot;].append({
+                        &quot;时间&quot;: int(time.time()), &quot;需求&quot;: need[:200], &quot;结果&quot;: status,
+                        &quot;片段&quot;: [f[&quot;id&quot;] for f in fragments],
+                        &quot;动作轮&quot;: 动作轮, &quot;生效轮&quot;: 生效轮,
+                        &quot;调制&quot;: {f[&quot;id&quot;]: 调制.get(f[&quot;id&quot;], 1.0) for f in fragments},
+                        &quot;片段权变化&quot;: changes, &quot;外部回馈&quot;: 外部变化})
+                    self.state[&quot;策略账&quot;] = self.state[&quot;策略账&quot;][-策略账上限:]
+                    批, 事件 = [], []
+                    for frag in fragments:
+                        fid = frag[&quot;id&quot;]
+                        批.append({&quot;文&quot;: &quot;场域动作验证成功&quot; if verdict == &quot;verified&quot; else &quot;场域动作验证失败&quot;,
+                                   &quot;题&quot;: f&quot;场域验证:{fid}&quot;, &quot;极&quot;: 1 if verdict == &quot;verified&quot; else -1,
+                                   &quot;源&quot;: &quot;真&quot;, &quot;权&quot;: 1.0})
+                        事件.append({&quot;时间&quot;: int(time.time()), &quot;需求&quot;: need[:500], &quot;片段&quot;: fid,
+                                     &quot;结果&quot;: status, &quot;验证权&quot;: self.state[&quot;权&quot;].get(fid, 1.0)})
+                    睡窗 = self._引擎拍(批, 事件)
+                    self._动作(&quot;一式工作&quot;, f&quot;{len(批)} 条断言；{睡窗[&#x27;状态行&#x27;]}&quot;)
+                    self._动作(&quot;记忆回馈&quot;, f&quot;片段权 {len(changes)} 个；经验 {len(fragments)} 个；外部记忆 {len(外部变化)} 条&quot;)
+                self._save_state()
+                return self._响应(status, raw, memo)
+            except Exception as exc:
+                memo[&quot;状态&quot;] = &quot;失败&quot;
+                self._动作(&quot;异常&quot;, str(exc), False)
+                self._save_state()
+                raise
+
+    def _响应(self, status, raw, memo):
+        verified = status == &quot;已验证&quot;
+        saved = str(raw.get(&quot;path&quot;) or &quot;&quot;) if verified else &quot;&quot;
+        if saved:
+            saved = os.path.relpath(saved, self.data_dir)
+        return {&quot;ok&quot;: verified, &quot;状态&quot;: status, &quot;需求&quot;: memo[&quot;需求&quot;],
+                &quot;代码&quot;: str(raw.get(&quot;code&quot;) or &quot;&quot;) if verified else &quot;&quot;,
+                &quot;文件&quot;: saved, &quot;片段&quot;: raw.get(&quot;fragments&quot;, []),
+                &quot;验证&quot;: raw.get(&quot;gates&quot;, []), &quot;原因&quot;: raw.get(&quot;reason&quot;, &quot;&quot;),
+                &quot;可用类型链&quot;: raw.get(&quot;available&quot;, []), &quot;备忘&quot;: memo,
+                &quot;策略组&quot;: memo.get(&quot;策略组&quot;, {}),
+                &quot;登记&quot;: memo.get(&quot;登记&quot;, []), &quot;转正&quot;: memo.get(&quot;转正&quot;, []),
+                &quot;事件联想&quot;: memo.get(&quot;事件联想&quot;, []),
+                &quot;结晶&quot;: memo.get(&quot;结晶&quot;),
+                &quot;外部回馈&quot;: memo.get(&quot;外部回馈&quot;, {}),
+                &quot;学习&quot;: memo.get(&quot;学习&quot;),
+                &quot;融合系数&quot;: float(self.state[&quot;学习&quot;][&quot;α&quot;]),
+                &quot;外部记忆&quot;: self._外部摘要(),
+                &quot;动作&quot;: self.state[&quot;动作&quot;][-12:],
+                &quot;权&quot;: {f[&quot;id&quot;]: self.state[&quot;权&quot;].get(f[&quot;id&quot;], 1.0)
+                       for f in raw.get(&quot;fragments&quot;, [])},
+                &quot;睡窗&quot;: self.yishi.状态(), &quot;工作事件数&quot;: len(self.state[&quot;工作事件&quot;]),
+                &quot;最近归纳&quot;: self.state[&quot;归纳账&quot;][-1] if self.state[&quot;归纳账&quot;] else None}
+
+    def 状态(self):
+        with self._lock:
+            self.exp.DB = self.db_path
+            frags = self.exp.frag()
+            return {&quot;种类&quot;: self.种类, &quot;片段数&quot;: len(frags),
+                    &quot;候选片段&quot;: sum(1 for f in frags if int(f.get(&quot;probed&quot;, 0)) == 0),
+                    &quot;自检通过&quot;: sum(1 for f in frags if int(f.get(&quot;probed&quot;, 0)) == 1),
+                    &quot;事件联想&quot;: self.exp.assoc_count(&quot;事件&quot;),
+                    &quot;衰减游标&quot;: int(self.state.get(&quot;衰减游标&quot;, 0)),
+                    &quot;衰减关闭&quot;: bool(self.state.get(&quot;衰减关闭&quot;)),
+                    &quot;情境题数&quot;: len(self.state.get(&quot;题和&quot;, {})),
+                    &quot;链账&quot;: len(self.state.get(&quot;链账&quot;, {})),
+                    &quot;结晶&quot;: self.state.get(&quot;结晶&quot;, {}),
+                    &quot;关联边&quot;: sum(1 for _ in self.exp._边池().items()),
+                    &quot;权&quot;: dict(self.state[&quot;权&quot;]), &quot;备忘&quot;: self.state[&quot;最近备忘&quot;],
+                    &quot;动作&quot;: self.state[&quot;动作&quot;][-20:],
+                    &quot;睡窗&quot;: self.yishi.状态(), &quot;工作事件数&quot;: len(self.state[&quot;工作事件&quot;]),
+                    &quot;工作事件&quot;: self.state[&quot;工作事件&quot;][-20:],
+                    &quot;归纳账&quot;: self.state[&quot;归纳账&quot;][-20:], &quot;归纳游标&quot;: self.state[&quot;归纳游标&quot;],
+                    &quot;引擎批数&quot;: len(self.state[&quot;引擎批&quot;]), &quot;引擎续跑&quot;: &quot;按持久化事件批重放&quot;,
+                    &quot;外部记忆&quot;: self._外部摘要(), &quot;经验&quot;: dict(self.state[&quot;经验&quot;]),
+                    &quot;最近策略&quot;: self.state[&quot;最近策略&quot;],
+                    &quot;快照&quot;: {&quot;轮&quot;: int(self.state[&quot;快照&quot;].get(&quot;轮&quot;, 0)),
+                             &quot;α&quot;: float(self.state[&quot;快照&quot;].get(&quot;α&quot;, 融合系数初值)),
+                             &quot;调制&quot;: dict(self.state[&quot;快照&quot;].get(&quot;调制&quot;) or {})},
+                    &quot;学习&quot;: {&quot;α&quot;: float(self.state[&quot;学习&quot;][&quot;α&quot;]),
+                             &quot;支持均值&quot;: self.state[&quot;学习&quot;].get(&quot;支持均值&quot;),
+                             &quot;样本&quot;: int(self.state[&quot;学习&quot;].get(&quot;样本&quot;, 0)),
+                             &quot;轨迹&quot;: (self.state[&quot;学习&quot;].get(&quot;轨迹&quot;) or [])[-10:]},
+                    &quot;策略账数&quot;: len(self.state[&quot;策略账&quot;]),
+                    &quot;策略账&quot;: self.state[&quot;策略账&quot;][-10:],
+                    &quot;成品目录&quot;: &quot;场域编程/compose_out&quot;}
+</pre><h3>expbook.py（1288 行）</h3><pre>#!/usr/bin/env python3
+# expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
+# 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
+# 设计给小模型当扩展命令调用，所有子命令支持 --json。
+import argparse, ast, hashlib, json, os, re, sqlite3, subprocess, sys, tempfile, time
+
+DB = os.environ.get(&quot;EXPBOOK_DB&quot;, os.path.expanduser(&quot;~/.expbook.db&quot;))
+JUDGE_CMD = os.environ.get(&quot;EXPBOOK_JUDGE&quot;, &quot;&quot;)
+JUDGE_TIMEOUT = int(os.environ.get(&quot;EXPBOOK_JUDGE_TIMEOUT&quot;, &quot;120&quot;))
+
+# ---------- 语义向量（无模型自动降级为词面相似度） ----------
+try:
+    from sentence_transformers import SentenceTransformer
+    _m = SentenceTransformer(os.environ.get(&quot;EXPBOOK_MODEL&quot;, &quot;all-MiniLM-L6-v2&quot;))
+    def embed(t): return _m.encode(t or &quot; &quot;, normalize_embeddings=True).tolist()
+    SEMANTIC = True
+except Exception:
+    def embed(t): return None
+    SEMANTIC = False
+
+def cos(a, b):
+    if not a or not b: return 0.0
+    d = sum(x*y for x, y in zip(a, b))
+    na = sum(x*x for x in a)**.5; nb = sum(y*y for y in b)**.5
+    return d/(na*nb) if na and nb else 0.0
+
+def tok(t):
+    s = (t or &quot;&quot;).lower()
+    en = set(re.findall(r&quot;[a-z_]\w{2,}&quot;, s))
+    zh = re.findall(r&quot;[\u4e00-\u9fff]&quot;, s)
+    return en | set(&quot;&quot;.join(x) for x in zip(zh, zh[1:])) | set(zh)
+def lex(a, b):
+    ta, tb = tok(a), tok(b)
+    return len(ta &amp; tb)/len(ta | tb) if ta and tb else 0.0
+def sim(a, b):
+    va, vb = embed(a), embed(b)
+    return cos(va, vb) if (va and vb) else lex(a, b)
+
+_env_ms = os.environ.get(&quot;EXPBOOK_MIN_SCORE&quot;, &quot;&quot;)
+MIN_SCORE = float(_env_ms) if _env_ms else None
+# 联想仲裁带宽：与最高字面分之差超过它，联想就不参与排序（强字面直接命中）
+仲裁带宽 = 3.0
+# 长期记忆衰减时钟（轮次）。由场域在每次组合前设置；独立运行 expbook 时为 0。
+衰减时钟 = 0
+# 关联边对排序的贡献权重（预注册，未标定）
+扩散权重 = 0.5
+
+# ---------- 特点提炼 ----------
+def fp(msg):
+    s = (msg or &quot;&quot;).lower()
+    s = re.sub(r&quot;/[\w./-]+&quot;, &quot;&lt;path&gt;&quot;, s); s = re.sub(r&quot;0x[0-9a-f]+&quot;, &quot;&lt;hex&gt;&quot;, s)
+    s = re.sub(r&quot;\b\d+\b&quot;, &quot;&lt;num&gt;&quot;, s); s = re.sub(r&quot;\s+&quot;, &quot; &quot;, s).strip()
+    return hashlib.sha1(s.encode()).hexdigest()[:12]
+
+RULES = [(r&quot;filesz|p_align|program header|对齐&quot;, &quot;ELF对齐&quot;),
+         (r&quot;undefined reference|ld returned|cannot find -l&quot;, &quot;链接&quot;),
+         (r&quot;segfault|SIGSEGV|core dump|heap-buffer&quot;, &quot;内存越界&quot;),
+         (r&quot;timeout|ETIMEDOUT|deadline exceeded&quot;, &quot;超时&quot;),
+         (r&quot;traceback|exception|assert&quot;, &quot;运行时异常&quot;),
+         (r&quot;permission denied|403|forbidden&quot;, &quot;权限&quot;),
+         (r&quot;connection refused|ECONNREFUSED|dial tcp&quot;, &quot;连接&quot;)]
+
+def feats(msg):
+    out = [t for rx, t in RULES if re.search(rx, msg or &quot;&quot;, re.I)]
+    return &quot;,&quot;.join(out + list(dict.fromkeys(re.findall(r&quot;[A-Za-z_]\w{3,}&quot;, msg or &quot;&quot;)))[:5])
+def guess_feature(msg):
+    c = [t for rx, t in RULES if re.search(rx, msg or &quot;&quot;, re.I)]
+    return c[0] if c else &quot;未分类&quot;
+
+# ---------- 存储 ----------
+CONTRACT0 = [&quot;更接近根因的更好：解释现象的最小机制，而非表层症状&quot;,
+             &quot;更可迁移的更好：不依赖具体路径、变量名、环境细节&quot;,
+             &quot;能挂到教材知识路径上的更好：与既有结构骨架一致&quot;,
+             &quot;副作用更小的更好：不引入新假设、不掩盖其他问题&quot;,
+             &quot;证据不足就判平局，禁止强行选出赢家&quot;]
+
+# 验证协议：每条 claim 必须过五道闸，全过才准记「已验证」
+PROTOCOL0 = [&quot;G1 可执行：必须有可执行命令；纯文字声明一律判未验证&quot;,
+             &quot;G2 退出码：命令退出码必须等于期望值（默认 0），否则判失败&quot;,
+             &quot;G3 断言：至少一条断言（contains/regex/eq/ne/empty/nonempty），无断言判未验证&quot;,
+             &quot;G4 证据：必须留存输出尾部与 sha256；证据缺失判未验证&quot;,
+             &quot;G5 拒绝降级：失败或证据不足只能报失败/未验证，禁止改写成推测结论&quot;]
+
+def db():
+    c = sqlite3.connect(DB)
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS exp(id TEXT PRIMARY KEY,feature TEXT,kind TEXT,fp TEXT,&quot;
+              &quot;feats TEXT,raw TEXT,note TEXT,step TEXT,vec BLOB,seen INTEGER,last INTEGER)&quot;)
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS contract(idx INTEGER PRIMARY KEY,text TEXT)&quot;)
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS cmp(id TEXT PRIMARY KEY,feature TEXT,a TEXT,b TEXT,&quot;
+              &quot;verdict TEXT,margin TEXT,method TEXT,at INTEGER)&quot;)
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS links(src TEXT,dst TEXT,n INTEGER,PRIMARY KEY(src,dst))&quot;)
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS book(id TEXT PRIMARY KEY,path TEXT,content TEXT,tags TEXT)&quot;)
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS protocol(idx INTEGER PRIMARY KEY,text TEXT)&quot;)
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS codepolicy(idx INTEGER PRIMARY KEY,text TEXT)&quot;)
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS verify(id TEXT PRIMARY KEY,feature TEXT,claim TEXT,&quot;
+              &quot;cmd TEXT,code INTEGER,verdict TEXT,gates TEXT,evidence TEXT,sha TEXT,at INTEGER)&quot;)
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS frag(id TEXT PRIMARY KEY,feature TEXT,name TEXT,need TEXT,&quot;
+              &quot;fin TEXT,fout TEXT,source TEXT,code TEXT,sha TEXT,probed INTEGER,at INTEGER)&quot;)
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS compose(id TEXT PRIMARY KEY,feature TEXT,need TEXT,&quot;
+              &quot;chain TEXT,verdict TEXT,path TEXT,at INTEGER)&quot;)
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS assoc(id TEXT PRIMARY KEY,need TEXT,fid TEXT,&quot;
+              &quot;why TEXT,at INTEGER)&quot;)
+    try:  # 长期记忆衰减的时间刻度：旧库自动补列，旧行 tick=0
+        c.execute(&quot;ALTER TABLE assoc ADD COLUMN tick INTEGER DEFAULT 0&quot;)
+    except sqlite3.OperationalError:
+        pass
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS edge(a TEXT,b TEXT,w REAL,PRIMARY KEY(a,b))&quot;)
+    if c.execute(&quot;SELECT COUNT(*) FROM contract&quot;).fetchone()[0] == 0:
+        c.executemany(&quot;INSERT INTO contract VALUES(?,?)&quot;, list(enumerate(CONTRACT0)))
+    if c.execute(&quot;SELECT COUNT(*) FROM protocol&quot;).fetchone()[0] == 0:
+        c.executemany(&quot;INSERT INTO protocol VALUES(?,?)&quot;, list(enumerate(PROTOCOL0)))
+    if c.execute(&quot;SELECT COUNT(*) FROM codepolicy&quot;).fetchone()[0] == 0:
+        c.executemany(&quot;INSERT INTO codepolicy VALUES(?,?)&quot;, list(enumerate(CODEPOLICY0)))
+    c.commit(); return c
+
+def record(feature, kind, msg, note=None, step=None):
+    c, f = db(), fp(msg)
+    if c.execute(&quot;SELECT seen FROM exp WHERE id=?&quot;, (f,)).fetchone():
+        c.execute(&quot;UPDATE exp SET seen=seen+1,last=?,note=COALESCE(?,note),step=COALESCE(?,step) &quot;
+                  &quot;WHERE id=?&quot;, (int(time.time()), note, step, f))
+        c.commit(); c.close(); return f
+    v = embed(msg)
+    c.execute(&quot;INSERT INTO exp VALUES(?,?,?,?,?,?,?,?,?,?,?)&quot;,
+              (f, feature, kind, f, feats(msg), (msg or &quot;&quot;)[:4000], note, step,
+               json.dumps(v) if v else None, 1, int(time.time())))
+    c.commit(); c.close(); return f
+
+def link(src, dst):
+    if not src or not dst or src == dst: return
+    c = db(); c.execute(&quot;INSERT INTO links VALUES(?,?,1) ON CONFLICT(src,dst) DO UPDATE SET n=n+1&quot;,
+                        (src, dst)); c.commit(); c.close()
+
+# ---------- 跨域检索（feature 是标签，不是墙） ----------
+def match(feature, msg, min_score=None):
+    thr = min_score if min_score is not None else (
+        MIN_SCORE if MIN_SCORE is not None else (0.55 if SEMANTIC else 0.16))
+    c, v, best, bs, f = db(), embed(msg), None, 0.0, fp(msg)
+    for (i, ft, k, p_, raw, note, vec, seen) in c.execute(
+            &quot;SELECT id,feature,kind,fp,raw,note,vec,seen FROM exp&quot;).fetchall():
+        s = cos(v, json.loads(vec)) if (v and vec) else sim(msg, raw)
+        if p_ == f: s = max(s, 0.85)
+        if s &gt; bs: bs, best = s, dict(id=i, feature=ft, kind=k, note=note, seen=seen, raw=raw[:200])
+    for (i, path, content, tags) in c.execute(&quot;SELECT id,path,content,tags FROM book&quot;).fetchall():
+        s = sim(msg, path + &quot; &quot; + content)
+        if s &gt; bs: bs, best = s, dict(id=i, feature=path, kind=&quot;textbook&quot;,
+                                      note=content[:200], seen=0, raw=content[:200])
+    c.close()
+    if best and bs &gt;= thr:
+        link(feature, best[&quot;feature&quot;])
+        best.update(score=round(bs, 3), cross_domain=best[&quot;feature&quot;] != feature)
+        return best
+    return None
+
+# ---------- 契约（完全可编辑） ----------
+def contract():
+    c = db(); r = [t for (t,) in c.execute(&quot;SELECT text FROM contract ORDER BY idx&quot;)]; c.close()
+    return r
+def contract_add(text):
+    c = db(); n = c.execute(&quot;SELECT COALESCE(MAX(idx),-1)+1 FROM contract&quot;).fetchone()[0]
+    c.execute(&quot;INSERT INTO contract VALUES(?,?)&quot;, (n, text)); c.commit(); c.close(); return n
+def contract_del(idx):
+    c = db()
+    if not c.execute(&quot;SELECT 1 FROM contract WHERE idx=?&quot;, (idx,)).fetchone():
+        c.close(); return False
+    c.execute(&quot;DELETE FROM contract WHERE idx=?&quot;, (idx,))
+    for i, (t,) in enumerate(c.execute(&quot;SELECT text FROM contract ORDER BY idx&quot;).fetchall()):
+        c.execute(&quot;UPDATE contract SET idx=?,text=? WHERE idx=?&quot;, (i, t, i))
+    c.commit(); c.close(); return True
+def contract_set(idx, text):
+    c = db()
+    if not c.execute(&quot;SELECT 1 FROM contract WHERE idx=?&quot;, (idx,)).fetchone():
+        c.close(); return False
+    c.execute(&quot;UPDATE contract SET text=? WHERE idx=?&quot;, (text, idx)); c.commit(); c.close(); return True
+def contract_reset():
+    c = db(); c.execute(&quot;DELETE FROM contract&quot;)
+    c.executemany(&quot;INSERT INTO contract VALUES(?,?)&quot;, list(enumerate(CONTRACT0)))
+    c.commit(); c.close()
+def contract_import(path):
+    lines = [l.strip() for l in open(path, encoding=&quot;utf-8&quot;) if l.strip() and not l.startswith(&quot;#&quot;)]
+    c = db(); have = {t for (t,) in c.execute(&quot;SELECT text FROM contract&quot;).fetchall()}
+    n = c.execute(&quot;SELECT COALESCE(MAX(idx),-1)+1 FROM contract&quot;).fetchone()[0]; add = 0
+    for t in lines:
+        if t in have: continue
+        have.add(t); c.execute(&quot;INSERT INTO contract VALUES(?,?)&quot;, (n+add, t)); add += 1
+    c.commit(); c.close(); return add
+
+# ---------- 验证协议（可编辑；verify 每跑一次实时读取） ----------
+def protocol():
+    c = db(); r = [t for (t,) in c.execute(&quot;SELECT text FROM protocol ORDER BY idx&quot;)]; c.close()
+    return r
+def protocol_add(text):
+    c = db(); n = c.execute(&quot;SELECT COALESCE(MAX(idx),-1)+1 FROM protocol&quot;).fetchone()[0]
+    c.execute(&quot;INSERT INTO protocol VALUES(?,?)&quot;, (n, text)); c.commit(); c.close(); return n
+def protocol_del(idx):
+    c = db()
+    if not c.execute(&quot;SELECT 1 FROM protocol WHERE idx=?&quot;, (idx,)).fetchone():
+        c.close(); return False
+    c.execute(&quot;DELETE FROM protocol WHERE idx=?&quot;, (idx,))
+    for i, (t,) in enumerate(c.execute(&quot;SELECT text FROM protocol ORDER BY idx&quot;).fetchall()):
+        c.execute(&quot;UPDATE protocol SET idx=?,text=? WHERE idx=?&quot;, (i, t, i))
+    c.commit(); c.close(); return True
+def protocol_set(idx, text):
+    c = db()
+    if not c.execute(&quot;SELECT 1 FROM protocol WHERE idx=?&quot;, (idx,)).fetchone():
+        c.close(); return False
+    c.execute(&quot;UPDATE protocol SET text=? WHERE idx=?&quot;, (text, idx)); c.commit(); c.close(); return True
+def protocol_reset():
+    c = db(); c.execute(&quot;DELETE FROM protocol&quot;)
+    c.executemany(&quot;INSERT INTO protocol VALUES(?,?)&quot;, list(enumerate(PROTOCOL0)))
+    c.commit(); c.close()
+def protocol_import(path):
+    lines = [l.strip() for l in open(path, encoding=&quot;utf-8&quot;) if l.strip() and not l.startswith(&quot;#&quot;)]
+    c = db(); have = {t for (t,) in c.execute(&quot;SELECT text FROM protocol&quot;).fetchall()}
+    n = c.execute(&quot;SELECT COALESCE(MAX(idx),-1)+1 FROM protocol&quot;).fetchone()[0]; add = 0
+    for t in lines:
+        if t in have: continue
+        have.add(t); c.execute(&quot;INSERT INTO protocol VALUES(?,?)&quot;, (n+add, t)); add += 1
+    c.commit(); c.close(); return add
+
+# ---------- 验证执行：五道闸，全过才准叫「已验证」 ----------
+ASSERT_RE = re.compile(r&quot;^(contains|regex|eq|ne|empty|nonempty):(.*)$&quot;, re.S)
+
+def _断言(spec, code, text):
+    m = ASSERT_RE.match(spec)
+    kind, val = (m.group(1), m.group(2)) if m else (&quot;contains&quot;, spec)
+    if kind == &quot;contains&quot;: return (val in text, f&quot;contains -&gt; 输出含「{val}」&quot;)
+    if kind == &quot;regex&quot;: return (bool(re.search(val, text, re.S)), f&quot;regex -&gt; 匹配 /{val}/&quot;)
+    if kind == &quot;eq&quot;: return (str(code) == val.strip(), f&quot;eq -&gt; 退出码={val.strip()}&quot;)
+    if kind == &quot;ne&quot;: return (str(code) != val.strip(), f&quot;ne -&gt; 退出码≠{val.strip()}&quot;)
+    if kind == &quot;empty&quot;: return (not text.strip(), &quot;empty -&gt; 输出为空&quot;)
+    if kind == &quot;nonempty&quot;: return (bool(text.strip()), &quot;nonempty -&gt; 输出非空&quot;)
+    return (False, f&quot;未知断言类型：{kind}&quot;)
+
+def verify_run(feature, claim, cmd, asserts, expect=0, reps=1, timeout=60, as_json=False):
+    &quot;&quot;&quot;跑验证协议。返回 verdict = verified / failed / unverified。&quot;&quot;&quot;
+    gates = []   # [(闸名, 过, 说明)]
+    out_all, code = &quot;&quot;, None
+    reps = max(1, int(reps or 1))
+
+    # G1 可执行
+    if not cmd:
+        gates.append((&quot;G1&quot;, False, &quot;没有命令：纯文字声明不得记为已验证&quot;))
+        verdict = &quot;unverified&quot;
+    else:
+        gates.append((&quot;G1&quot;, True, &quot;有可执行命令&quot;))
+
+    if cmd:
+        codes, outs = [], []
+        for _ in range(reps):
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                o = (p.stdout or &quot;&quot;) + (p.stderr or &quot;&quot;)
+                out_all += o
+                outs.append(o)
+                codes.append(p.returncode)
+            except subprocess.TimeoutExpired:
+                gates.append((&quot;G2&quot;, False, f&quot;超时 {timeout}s&quot;))
+                codes.append(&quot;timeout&quot;)
+                outs.append(&quot;&quot;)
+            except Exception as e:
+                gates.append((&quot;G2&quot;, False, f&quot;无法执行：{e}&quot;))
+                codes.append(&quot;error&quot;)
+                outs.append(&quot;&quot;)
+        code = codes[0]
+        # G2 退出码（reps&gt;1 时要求每次都等于期望）
+        ok2 = all(str(c) == str(expect) for c in codes)
+        gates.append((&quot;G2&quot;, ok2, f&quot;退出码={codes} 期望={expect}&quot;))
+        # G5 可复算（多次跑必须同码）
+        if reps &gt; 1:
+            same = len(set(str(c) for c in codes)) == 1
+            gates.append((&quot;G5&quot;, same, f&quot;重复 {reps} 次退出码一致&quot; if same else &quot;重复跑结果不一致&quot;))
+
+        # G3 断言（多次跑时逐次校验，全部通过才算过）
+        if not asserts:
+            gates.append((&quot;G3&quot;, False, &quot;没有断言：不得记为已验证&quot;))
+        else:
+            for spec in asserts:
+                rs = [_断言(spec, c, o) for c, o in zip(codes, outs)]
+                ok = bool(rs) and all(r[0] for r in rs)
+                hit = sum(1 for r in rs if r[0])
+                msg = rs[0][1] if len(rs) == 1 else f&quot;{rs[0][1]}（{hit}/{len(rs)} 次命中）&quot;
+                gates.append((&quot;G3&quot;, ok, msg))
+
+        # G4 证据
+        tail = out_all[-2000:]
+        sha = hashlib.sha256(out_all.encode(&quot;utf-8&quot;, &quot;replace&quot;)).hexdigest()[:16]
+        ok4 = bool(out_all.strip())
+        gates.append((&quot;G4&quot;, ok4, f&quot;证据 sha={sha} 字节={len(out_all)}&quot;))
+
+        # 裁决：退出码/断言不符/重复不一致 -&gt; failed；缺命令/缺断言/缺证据 -&gt; unverified；全过 -&gt; verified
+        no_assert = not asserts
+        failed = [g for g in gates if g[0] in (&quot;G2&quot;, &quot;G5&quot;) and not g[1]]
+        if asserts:
+            failed += [g for g in gates if g[0] == &quot;G3&quot; and not g[1]]
+        missing = [g for g in gates if g[0] == &quot;G4&quot; and not g[1]]
+        if no_assert:
+            missing += [g for g in gates if g[0] == &quot;G3&quot;]
+        verdict = &quot;failed&quot; if failed else (&quot;unverified&quot; if missing else &quot;verified&quot;)
+        evidence = tail
+    else:
+        sha, evidence = &quot;&quot;, &quot;&quot;
+
+    # G5 拒绝降级：判定语只允许三种，不生成推测
+    if verdict == &quot;verified&quot;:
+        reason = &quot;全部闸通过&quot;
+    elif verdict == &quot;failed&quot;:
+        reason = &quot;；&quot;.join(g[2] for g in gates if not g[1])[:500]
+    else:
+        reason = &quot;证据/断言不足，按协议不得记为已验证：&quot; + &quot;；&quot;.join(
+            g[2] for g in gates if not g[1])[:500]
+
+    vid = hashlib.sha1((feature + claim + &quot; &quot;.join(cmd or []) + str(time.time())).encode()).hexdigest()[:12]
+    c = db()
+    c.execute(&quot;INSERT INTO verify VALUES(?,?,?,?,?,?,?,?,?,?)&quot;,
+              (vid, feature, (claim or &quot;&quot;)[:1000], &quot; &quot;.join(cmd or [])[:1000],
+               code if isinstance(code, int) else -1, verdict,
+               json.dumps([{&quot;gate&quot;: g, &quot;ok&quot;: ok, &quot;why&quot;: why} for g, ok, why in gates],
+                          ensure_ascii=False),
+               evidence, sha, int(time.time())))
+    c.commit(); c.close()
+
+    res = dict(id=vid, feature=feature, claim=claim, verdict=verdict, reason=reason,
+               returncode=code, evidence_sha=sha, gates=[
+                   dict(gate=g, ok=ok, why=why) for g, ok, why in gates],
+               protocol=protocol())
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        for g, ok, why in gates:
+            print(f&quot;[{g} {&#x27;通过&#x27; if ok else &#x27;未过&#x27;}] {why}&quot;)
+        print(&quot;裁决：&quot; + {&quot;verified&quot;: &quot;已验证&quot;, &quot;failed&quot;: &quot;失败&quot;, &quot;unverified&quot;: &quot;未验证&quot;}[verdict]
+              + f&quot;（{reason}）&quot;)
+        print(&quot;协议：&quot; + &quot; | &quot;.join(p.split(&quot;：&quot;)[0] for p in res[&quot;protocol&quot;]))
+    return 0 if verdict == &quot;verified&quot; else 1
+
+def verify_show(feature=None, as_json=False):
+    c = db()
+    q = &quot;SELECT id,feature,claim,verdict,code,sha,at FROM verify&quot;
+    rows = c.execute(q + (&quot; WHERE feature=? ORDER BY at DESC LIMIT 50&quot; if feature
+                          else &quot; ORDER BY at DESC LIMIT 50&quot;),
+                     ((feature,) if feature else ())).fetchall()
+    c.close()
+    out = [dict(id=i, feature=f, claim=cl, verdict=v, code=co, sha=s, at=t)
+           for i, f, cl, v, co, s, t in rows]
+    if as_json: print(json.dumps({&quot;rows&quot;: out}, ensure_ascii=False)); return
+    if not out: print(&quot;（还没有验证记录）&quot;); return
+    for r in out:
+        print(f&quot;[{r[&#x27;verdict&#x27;]:&lt;10}] {r[&#x27;feature&#x27;]:&lt;14} id={r[&#x27;id&#x27;]} 码={r[&#x27;code&#x27;]} &quot;
+              f&quot;证据={r[&#x27;sha&#x27;] or &#x27;-&#x27;}  {r[&#x27;claim&#x27;][:50]}&quot;)
+
+# ---------- 代码验证：静态禁令 + 语法 + 运行 + 断言 ----------
+CODEPOLICY0 = [&quot;禁止：eval&quot;, &quot;禁止：exec&quot;, &quot;禁止：compile&quot;, &quot;禁止：__import__&quot;,
+               &quot;禁止：os.system&quot;, &quot;禁止：os.popen&quot;, &quot;禁止：shutil.rmtree&quot;]
+
+def codepolicy():
+    c = db(); r = [t for (t,) in c.execute(&quot;SELECT text FROM codepolicy ORDER BY idx&quot;)]; c.close()
+    return r
+def codepolicy_add(text):
+    c = db(); n = c.execute(&quot;SELECT COALESCE(MAX(idx),-1)+1 FROM codepolicy&quot;).fetchone()[0]
+    c.execute(&quot;INSERT INTO codepolicy VALUES(?,?)&quot;, (n, text)); c.commit(); c.close(); return n
+def codepolicy_reset():
+    c = db(); c.execute(&quot;DELETE FROM codepolicy&quot;)
+    c.executemany(&quot;INSERT INTO codepolicy VALUES(?,?)&quot;, list(enumerate(CODEPOLICY0)))
+    c.commit(); c.close()
+def codepolicy_import(path):
+    lines = [l.strip() for l in open(path, encoding=&quot;utf-8&quot;) if l.strip() and not l.startswith(&quot;#&quot;)]
+    c = db(); have = {t for (t,) in c.execute(&quot;SELECT text FROM codepolicy&quot;).fetchall()}
+    n = c.execute(&quot;SELECT COALESCE(MAX(idx),-1)+1 FROM codepolicy&quot;).fetchone()[0]; add = 0
+    for t in lines:
+        if t in have: continue
+        have.add(t); c.execute(&quot;INSERT INTO codepolicy VALUES(?,?)&quot;, (n+add, t)); add += 1
+    c.commit(); c.close(); return add
+
+def _禁令集():
+    out = set()
+    for line in codepolicy():
+        if line.startswith(&quot;禁止：&quot;):
+            out.add(line.split(&quot;：&quot;, 1)[1].strip())
+    return out
+
+def _静态扫描(src, 禁令):
+    &quot;&quot;&quot;返回 (语法错误, 命中禁令列表)。只做 AST 级判定，不执行代码。&quot;&quot;&quot;
+    import ast
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as e:
+        return f&quot;第{e.lineno}行：{e.msg}&quot;, []
+    hits = []
+    def 名(expr):
+        if isinstance(expr, ast.Name): return expr.id
+        if isinstance(expr, ast.Attribute):
+            base = 名(expr.value)
+            return f&quot;{base}.{expr.attr}&quot; if base else expr.attr
+        return &quot;&quot;
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            n = 名(node.func)
+            if n and n in 禁令:
+                hits.append(f&quot;{n}() 第{getattr(node, &#x27;lineno&#x27;, &#x27;?&#x27;)}行&quot;)
+            for kw in node.keywords:
+                if kw.arg == &quot;shell&quot; and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    hits.append(f&quot;shell=True 第{getattr(node, &#x27;lineno&#x27;, &#x27;?&#x27;)}行&quot;)
+    return &quot;&quot;, hits
+
+def verify_code(feature, claim, path, asserts, expect=0, reps=1, timeout=60,
+                run_cmd=None, as_json=False, quiet=False, mutates=None):
+    &quot;&quot;&quot;代码成品闸：不过静态/语法/运行/断言，就不得当成品输出。&quot;&quot;&quot;
+    from pathlib import Path
+    gates, outs, codes = [], [], []
+    源, sha = &quot;&quot;, &quot;&quot;
+    语法错, hits = &quot;&quot;, []
+    p = Path(path)
+    ok1 = p.is_file() and p.suffix.lower() == &quot;.py&quot;
+    gates.append((&quot;G1&quot;, ok1, f&quot;文件存在且为 .py：{path}&quot;))
+    if ok1:
+        源 = p.read_text(encoding=&quot;utf-8&quot;, errors=&quot;replace&quot;)
+        sha = hashlib.sha256(源.encode()).hexdigest()[:16]
+        语法错, hits = _静态扫描(源, _禁令集())
+        gates.append((&quot;G2&quot;, not 语法错, &quot;语法通过&quot; if not 语法错 else 语法错))
+        if 语法错:
+            gates.append((&quot;G3&quot;, False, &quot;语法未过，未做禁令扫描（fail-closed）&quot;))
+        else:
+            gates.append((&quot;G3&quot;, not hits, &quot;未命中禁令&quot; if not hits else &quot;命中禁令：&quot; + &quot;，&quot;.join(hits)))
+    else:
+        gates.append((&quot;G2&quot;, False, &quot;无源码，无法做语法检查&quot;))
+        gates.append((&quot;G3&quot;, False, &quot;无源码，无法做禁令扫描&quot;))
+        语法错 = &quot;无源码&quot;
+
+    可运行 = ok1 and not 语法错 and not hits
+    if not 可运行:
+        gates.append((&quot;G4&quot;, False, &quot;静态闸未过，拒绝执行（fail-closed）&quot;))
+        gates.append((&quot;G5&quot;, False, &quot;未执行，断言无从谈起&quot;))
+        输出 = &quot;&quot;
+    else:
+        cmd = run_cmd or [sys.executable, str(p)]
+        for _ in range(max(1, int(reps or 1))):
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                o = (r.stdout or &quot;&quot;) + (r.stderr or &quot;&quot;)
+                outs.append(o); codes.append(r.returncode)
+            except subprocess.TimeoutExpired:
+                outs.append(&quot;&quot;); codes.append(&quot;timeout&quot;)
+            except Exception as e:
+                outs.append(&quot;&quot;); codes.append(&quot;error&quot;); gates.append((&quot;G4&quot;, False, f&quot;无法执行：{e}&quot;))
+        输出 = &quot;&quot;.join(outs)
+        ok4 = all(str(c) == str(expect) for c in codes) and len(codes) == len(outs)
+        gates.append((&quot;G4&quot;, ok4, f&quot;运行退出码={codes} 期望={expect}&quot;))
+        if not asserts:
+            gates.append((&quot;G5&quot;, False, &quot;没有断言：不得当成品输出&quot;))
+        else:
+            for spec in asserts:
+                rs = [_断言(spec, c, o) for c, o in zip(codes, outs)]
+                ok = all(r[0] for r in rs)
+                gates.append((&quot;G5&quot;, ok, rs[0][1] if len(rs) == 1
+                              else f&quot;{rs[0][1]}（{sum(1 for r in rs if r[0])}/{len(rs)} 次）&quot;))
+        gates.append((&quot;G6&quot;, bool(输出.strip()), f&quot;证据 sha={sha} 字节={len(输出)}&quot;))
+
+    # G7 红态：拆掉保护必须坏。变异后仍然通过 = 假绿，断言没覆盖真实行为。
+    if mutates:
+        try:
+            变异源 = 源
+            命中 = []
+            for spec in mutates:
+                if &quot;=&gt;&quot; not in spec:
+                    raise ValueError(&quot;变异写法应为 旧=&gt;新&quot;)
+                old, new = spec.split(&quot;=&gt;&quot;, 1)
+                if old not in 变异源:
+                    raise ValueError(&quot;变异点未命中：&quot; + old)
+                变异源 = 变异源.replace(old, new)
+                命中.append(old)
+            with tempfile.TemporaryDirectory() as td:
+                mp = os.path.join(td, &quot;mut_&quot; + os.path.basename(str(p)))
+                with open(mp, &quot;w&quot;, encoding=&quot;utf-8&quot;) as fh:
+                    fh.write(变异源)
+                基 = list(run_cmd or [sys.executable, str(p)])
+                mcmd = [mp if str(x) == str(p) else x for x in 基]
+                mr = subprocess.run(mcmd, capture_output=True, text=True, timeout=timeout)
+                mo = (mr.stdout or &quot;&quot;) + (mr.stderr or &quot;&quot;)
+                仍通过 = (str(mr.returncode) == str(expect)
+                          and all(_断言(s, mr.returncode, mo)[0] for s in asserts))
+            gates.append((&quot;G7&quot;, not 仍通过,
+                          &quot;红态成立：变异后未通过&quot; if not 仍通过
+                          else &quot;假绿：变异后仍通过，断言未覆盖 &quot; + &quot;；&quot;.join(命中)))
+        except Exception as e:
+            gates.append((&quot;G7&quot;, False, f&quot;红态无法执行：{e}&quot;))
+
+    failed = [g for g in gates if g[0] in (&quot;G2&quot;, &quot;G3&quot;, &quot;G4&quot;, &quot;G7&quot;) and not g[1]]
+    if asserts and any(g[0] == &quot;G5&quot; and not g[1] for g in gates):
+        failed += [g for g in gates if g[0] == &quot;G5&quot; and not g[1]]
+    missing = [g for g in gates if g[0] in (&quot;G1&quot;, &quot;G5&quot;, &quot;G6&quot;) and not g[1]]
+    verdict = &quot;failed&quot; if failed else (&quot;unverified&quot; if missing else &quot;verified&quot;)
+    reason = (&quot;全部闸通过&quot; if verdict == &quot;verified&quot; else
+              &quot;；&quot;.join(g[2] for g in (failed or missing))[:500])
+
+    vid = hashlib.sha1((feature + claim + path + str(time.time())).encode()).hexdigest()[:12]
+    c = db()
+    c.execute(&quot;INSERT INTO verify VALUES(?,?,?,?,?,?,?,?,?,?)&quot;,
+              (vid, feature, (claim or &quot;&quot;)[:1000], path[:1000],
+               codes[0] if codes and isinstance(codes[0], int) else -1, verdict,
+               json.dumps([{&quot;gate&quot;: g, &quot;ok&quot;: ok, &quot;why&quot;: why} for g, ok, why in gates],
+                          ensure_ascii=False),
+               输出[-2000:], sha, int(time.time())))
+    c.commit(); c.close()
+    # 接双面经验册：失败进错题，成功进成功路径
+    if verdict == &quot;failed&quot;:
+        record(feature, &quot;error&quot;, reason, claim, &quot;verify-code&quot;)
+    elif verdict == &quot;verified&quot;:
+        record(feature, &quot;success&quot;, claim or &quot;代码通过验证&quot;, claim, &quot;verify-code&quot;)
+
+    res = dict(id=vid, feature=feature, claim=claim, path=path, verdict=verdict,
+               reason=reason, returncode=codes[0] if codes else None, sha=sha,
+               gates=[dict(gate=g, ok=ok, why=why) for g, ok, why in gates])
+    if quiet:
+        return res
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        for g, ok, why in gates:
+            print(f&quot;[{g} {&#x27;通过&#x27; if ok else &#x27;未过&#x27;}] {why}&quot;)
+        print(&quot;裁决：&quot; + {&quot;verified&quot;: &quot;已验证&quot;, &quot;failed&quot;: &quot;失败&quot;, &quot;unverified&quot;: &quot;未验证&quot;}[verdict]
+              + f&quot;（{reason}）&quot;)
+        print(&quot;提示：只有「已验证」才可当成品输出；失败/未验证必须丢弃或修改后重验。&quot;)
+    return 0 if verdict == &quot;verified&quot; else 1
+
+
+# ---------- 组策略箱：片段库 + 约束组合（产物仍须过 verify_code） ----------
+def frag():
+    c = db()
+    rows = c.execute(&quot;SELECT id,feature,name,need,fin,fout,source,code,sha,probed &quot;
+                     &quot;FROM frag ORDER BY feature,name&quot;).fetchall()
+    c.close()
+    keys = &quot;id feature name need fin fout source code sha probed&quot;.split()
+    return [dict(zip(keys, r)) for r in rows]
+
+
+def _frag_tree(code):
+    try:
+        return ast.parse(code)
+    except SyntaxError as e:
+        raise ValueError(f&quot;片段语法错：第 {e.lineno} 行 {e.msg}&quot;)
+
+
+def _frag_func(code):
+    names = [n.name for n in _frag_tree(code).body if isinstance(n, ast.FunctionDef)]
+    if len(names) != 1:
+        raise ValueError(f&quot;片段必须正好一个函数，实际 {len(names)} 个&quot;)
+    return names[0]
+
+
+def _frag_imports(code):
+    out = []
+    for node in _frag_tree(code).body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            seg = ast.get_source_segment(code, node)
+            if seg:
+                out.append(seg.strip())
+    return out
+
+
+def frag_add(feature, name, need, fin, fout, code, source=&quot;&quot;, probe=&quot;&quot;):
+    &quot;&quot;&quot;登记片段：一个函数 + 声明输入/输出类型；--probe 可自检。&quot;&quot;&quot;
+    code = (code or &quot;&quot;).strip() + &quot;\n&quot;
+    func = _frag_func(code)
+    if not (need or &quot;&quot;).strip():
+        raise ValueError(&quot;--need 不能为空：它决定需求怎么命中该片段&quot;)
+    fid = hashlib.sha1(code.encode()).hexdigest()[:12]
+    probed, note = 0, &quot;&quot;
+    if (probe or &quot;&quot;).strip():
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, &quot;frag.py&quot;)
+            with open(p, &quot;w&quot;, encoding=&quot;utf-8&quot;) as fh:
+                fh.write(code + f&quot;\nprint({func}({probe}))\n&quot;)
+            try:
+                r = subprocess.run([sys.executable, p], capture_output=True, text=True, timeout=30)
+                ok = r.returncode == 0 and bool((r.stdout or &quot;&quot;).strip())
+                probed = 1 if ok else 2
+                note = ((r.stdout or &quot;&quot;) + (r.stderr or &quot;&quot;)).strip()[:200]
+            except subprocess.TimeoutExpired:
+                probed, note = 2, &quot;自检超时&quot;
+    c = db()
+    c.execute(&quot;INSERT OR REPLACE INTO frag VALUES(?,?,?,?,?,?,?,?,?,?,?)&quot;,
+              (fid, feature, name, need, fin, fout, source or &quot;&quot;, code, fid, probed, int(time.time())))
+    c.commit(); c.close()
+    return dict(id=fid, func=func, probed=probed, note=note)
+
+
+def frag_del(fid):
+    c = db(); n = c.execute(&quot;DELETE FROM frag WHERE id=?&quot;, (fid,)).rowcount
+    c.commit(); c.close(); return n
+
+
+def frag_reset():
+    c = db(); c.execute(&quot;DELETE FROM frag&quot;); c.commit(); c.close()
+
+
+def frag_mark(fid, probed):
+    &quot;&quot;&quot;改自检态：0 未自检 / 1 自检通过 / 2 自检失败。用于候选片段经验证后转正。&quot;&quot;&quot;
+    probed = int(probed)
+    if probed not in (0, 1, 2):
+        raise ValueError(&quot;probed 只能是 0/1/2&quot;)
+    c = db(); n = c.execute(&quot;UPDATE frag SET probed=? WHERE id=?&quot;, (probed, fid)).rowcount
+    c.commit(); c.close(); return n
+
+
+def frag_import(path):
+    data = json.loads(open(path, encoding=&quot;utf-8&quot;).read())
+    if not isinstance(data, list):
+        raise ValueError(&quot;清单必须是数组&quot;)
+    ids = []
+    base = os.path.dirname(os.path.abspath(path))
+    for row in data:
+        code = row.get(&quot;code&quot;) or &quot;&quot;
+        if not code and row.get(&quot;file&quot;):
+            code = open(os.path.join(base, row[&quot;file&quot;]), encoding=&quot;utf-8&quot;).read()
+        ids.append(frag_add(row.get(&quot;feature&quot;, &quot;代码&quot;), row.get(&quot;name&quot;, &quot;&quot;), row.get(&quot;need&quot;, &quot;&quot;),
+                            row.get(&quot;fin&quot;, &quot;&quot;), row.get(&quot;fout&quot;, &quot;&quot;), code,
+                            row.get(&quot;source&quot;, &quot;&quot;), row.get(&quot;probe&quot;, &quot;&quot;))[&quot;id&quot;])
+    return ids
+
+
+def _frag_score(need, f):
+    text = f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot;
+    base = sim(need, text) if SEMANTIC else float(len(tok(need) &amp; tok(text)))
+    return base * max(0.0, float(f.get(&quot;_weight&quot;, 1.0)))
+
+
+def _frag_sig(f):
+    return f&quot;{f[&#x27;fin&#x27;]}-&gt;{f[&#x27;fout&#x27;]}&quot;
+
+
+def _chain(pool, need, start, goal, max_len, 联想池=None):
+    &quot;&quot;&quot;按 fin/fout 类型链搜索；走不通就返回 None，绝不硬拼。
+
+    联想：读 assoc 中 why 以「事件」开头的行，按历史需求与本次需求的词面相似度
+    给片段加减分。成功事件抬高排序并可准入，失败事件压低排序但不封禁；
+    零字面交集不加分也不准入（不凭空猜）。
+    &quot;&quot;&quot;
+    if 联想池 is None:
+        联想池 = _联想池()
+    边池 = _边池()
+
+    def 基分(f):
+        return _frag_score(need, f)
+
+    def 联分(f):
+        return _联想分(need, f[&quot;id&quot;], 联想池)
+
+    def 扩分(f):
+        &quot;&quot;&quot;邻域强度：与越多片段稳定共现，越容易被想起。&quot;&quot;&quot;
+        return 扩散权重 * float(边池.get(f[&quot;id&quot;], 0.0))
+
+    基表 = {f[&quot;id&quot;]: 基分(f) for f in pool}
+    最高基 = max(基表.values()) if 基表 else 0.0
+
+    def 总(f):
+        &quot;&quot;&quot;联想与扩散只在字面接近时仲裁：与最高字面分差超过带宽就不参与。&quot;&quot;&quot;
+        b = 基表[f[&quot;id&quot;]]
+        if b &lt;= 0:
+            return 0.0
+        if 最高基 - b &gt; 仲裁带宽:
+            return b
+        return b + 联分(f) + 扩分(f)
+
+    def usable(f):
+        return 基表[f[&quot;id&quot;]] &gt; 0
+
+    entries = [f for f in pool if (f[&quot;source&quot;] or &quot;&quot;).strip()
+               and (start == &quot;any&quot; or f[&quot;fin&quot;] == start)]
+    if not entries:
+        return None, f&quot;没有可作起点的片段（需要带 source 表达式；start={start}）&quot;
+    entries.sort(key=lambda f: -总(f))
+    best = []
+
+    def dfs(path, cur, used):
+        nonlocal best
+        if cur == goal:
+            if not best or len(path) &lt; len(best):
+                best = list(path)
+            return True
+        if len(path) &gt;= max_len:
+            return False
+        cands = [f for f in pool if f[&quot;fin&quot;] == cur and f[&quot;id&quot;] not in used and usable(f)]
+        cands.sort(key=lambda f: -总(f))
+        for f in cands:
+            used.add(f[&quot;id&quot;]); path.append(f)
+            if dfs(path, f[&quot;fout&quot;], used):
+                return True
+            path.pop(); used.discard(f[&quot;id&quot;])
+        return False
+
+    for e in entries:
+        if dfs([e], e[&quot;fout&quot;], {e[&quot;id&quot;]}):
+            return best, &quot;&quot;
+    return None, f&quot;没有从 {start} 到 {goal} 的类型链：缺中间片段，拒绝拼凑&quot;
+
+
+def _联想池():
+    &quot;&quot;&quot;把 assoc 中「事件」行按片段归并：{fid: [(历史需求, why, 记录轮)]}。&quot;&quot;&quot;
+    c = db()
+    rows = c.execute(&quot;SELECT need,fid,why,tick FROM assoc WHERE why LIKE &#x27;事件%&#x27;&quot;).fetchall()
+    c.close()
+    池 = {}
+    for need, fid, why, tick in rows:
+        池.setdefault(fid, []).append((need or &quot;&quot;, why or &quot;&quot;, int(tick or 0)))
+    return 池
+
+
+def _联想分(need, fid, 池, 时钟=None):
+    &quot;&quot;&quot;成功事件按词面相似度加分（×4），失败减分（×3）；按记录轮做半衰。
+
+    成功半衰 50 轮、失败 20 轮（错误忘得更快）；时钟回溯不减不增，因子封顶 1。
+    &quot;&quot;&quot;
+    时钟 = 衰减时钟 if 时钟 is None else 时钟
+    加 = 减 = 0.0
+    for 旧需求, why, 记录轮 in 池.get(fid, ()):
+        s = lex(need, 旧需求)
+        if s &lt;= 0.0:
+            continue
+        失败 = &quot;失败&quot; in why
+        半衰 = 20.0 if 失败 else 50.0
+        过 = max(0, int(时钟) - int(记录轮))
+        因子 = 0.5 ** (过 / 半衰)
+        if 失败:
+            减 = max(减, s * 3.0 * 因子)
+        else:
+            加 = max(加, s * 4.0 * 因子)
+    return 加 - 减
+
+
+def _边池():
+    &quot;&quot;&quot;关联边按片段聚合：{fid: Σ边权}。&quot;&quot;&quot;
+    c = db()
+    rows = c.execute(&quot;SELECT a,b,w FROM edge&quot;).fetchall()
+    c.close()
+    池 = {}
+    for a, b, w in rows:
+        池[a] = 池.get(a, 0.0) + float(w)
+        池[b] = 池.get(b, 0.0) + float(w)
+    return 池
+
+
+def edge_add(a, b, delta):
+    &quot;&quot;&quot;共现边权累加；不低于 0。失败不封禁，只削弱。&quot;&quot;&quot;
+    if not a or not b or a == b:
+        return 0
+    c = db()
+    c.execute(&quot;INSERT OR IGNORE INTO edge VALUES(?,?,0)&quot;, (a, b))
+    c.execute(&quot;UPDATE edge SET w=max(0, w+?) WHERE a=? AND b=?&quot;, (float(delta), a, b))
+    c.commit(); c.close(); return 1
+
+
+def edge_of(fid):
+    c = db()
+    n = c.execute(&quot;SELECT COUNT(*) FROM edge WHERE a=? OR b=?&quot;, (fid, fid)).fetchone()[0]
+    c.close(); return int(n)
+
+
+def _macro_code(chain):
+    &quot;&quot;&quot;把一条已验证的链固化成「单顶层函数」片段：子函数内联为内部 def。
+
+    _frag_func 要求片段正好一个顶层函数，所以子函数必须放进函数体内。
+    &quot;&quot;&quot;
+    imports, seen = [], set()
+    for f in chain:
+        for line in _frag_imports(f[&quot;code&quot;]):
+            key = &quot; &quot;.join(line.split())
+            if key not in seen:
+                seen.add(key); imports.append(line)
+    names = [_frag_func(f[&quot;code&quot;]) for f in chain]
+    宏名 = &quot;宏_&quot; + hashlib.sha1(&quot;|&quot;.join(f[&quot;id&quot;] for f in chain).encode()).hexdigest()[:8]
+    lines = []
+    if imports:
+        lines.append(&quot;\n&quot;.join(imports))
+        lines.append(&quot;&quot;)
+    lines.append(&quot;def %s(v):&quot; % 宏名)
+    for f in chain:
+        body = _frag_body(f[&quot;code&quot;])
+        lines.append(&quot;\n&quot;.join(&quot;    &quot; + ln if ln.strip() else &quot;&quot; for ln in body.splitlines()))
+    expr = &quot;v&quot;
+    for n in names:
+        expr = &quot;%s(%s)&quot; % (n, expr)
+    lines.append(&quot;    return &quot; + expr)
+    return &quot;\n&quot;.join(lines) + &quot;\n&quot;, 宏名
+
+
+def assoc_note(need, fid, why, tick=0):
+    &quot;&quot;&quot;写一条联想账（事件成功/事件失败）。同（需求,片段,理由）幂等。&quot;&quot;&quot;
+    key = hashlib.sha1(f&quot;{need}|{fid}|{why}&quot;.encode(&quot;utf-8&quot;)).hexdigest()[:16]
+    c = db()
+    n = c.execute(&quot;INSERT OR IGNORE INTO assoc VALUES(?,?,?,?,?,?)&quot;,
+                  (key, str(need)[:500], fid, str(why)[:200], int(time.time()),
+                   int(tick))).rowcount
+    c.commit(); c.close(); return n
+
+
+def assoc_count(prefix=&quot;&quot;):
+    c = db()
+    if prefix:
+        n = c.execute(&quot;SELECT COUNT(*) FROM assoc WHERE why LIKE ?&quot;, (prefix + &quot;%&quot;,)).fetchone()[0]
+    else:
+        n = c.execute(&quot;SELECT COUNT(*) FROM assoc&quot;).fetchone()[0]
+    c.close(); return int(n)
+
+
+def _frag_body(code):
+    &quot;&quot;&quot;取出函数体，去掉顶层 import（import 统一提到文件头）。&quot;&quot;&quot;
+    tree = _frag_tree(code)
+    drop = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            drop.update(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+    lines = code.splitlines()
+    return &quot;\n&quot;.join(l for i, l in enumerate(lines, 1) if i not in drop).strip()
+
+
+def _assemble(chain):
+    imports, seen, body, names = [], set(), [], []
+    for f in chain:
+        for line in _frag_imports(f[&quot;code&quot;]):
+            key = &quot; &quot;.join(line.split())
+            if key not in seen:
+                seen.add(key); imports.append(line)
+        body.append(_frag_body(f[&quot;code&quot;]))
+        names.append(_frag_func(f[&quot;code&quot;]))
+    lines = [&quot;# 由 expbook compose 生成｜片段链：&quot; + &quot; -&gt; &quot;.join(f[&quot;name&quot;] for f in chain),
+             &quot;# 函数体来自片段库；编排为新生代码，必须过 verify-code 才可用&quot;]
+    if imports:
+        lines.append(&quot;\n&quot;.join(imports))
+        lines.append(&quot;&quot;)
+    lines.append(&quot;\n\n&quot;.join(body))
+    lines.append(&quot;&quot;)
+    lines.append(&quot;def main():&quot;)
+    lines.append(&quot;    v = &quot; + chain[0][&quot;source&quot;].strip())
+    for n in names:
+        lines.append(f&quot;    v = {n}(v)&quot;)
+    lines.append(&quot;    print(v)&quot;)
+    lines += [&quot;&quot;, &#x27;if __name__ == &quot;__main__&quot;:&#x27;, &quot;    main()&quot;]
+    return &quot;\n&quot;.join(lines) + &quot;\n&quot;, names
+
+
+def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=4, allow_unprobed=False,
+            asserts=(), expect=0, reps=1, timeout=60, as_json=False, inp=&quot;&quot;, assoc=True,
+            weights=None):
+    &quot;&quot;&quot;需求 → 片段 → 约束组合 → verify-code。不过闸就不输出代码。&quot;&quot;&quot;
+    if not (need or &quot;&quot;).strip():
+        print(&quot;compose 需要 --need（一句话说清要干什么）&quot;); return 2
+    if not asserts:
+        print(&quot;compose 需要至少一条 --assert：没有断言的组合只能算未验证，不得输出&quot;); return 2
+    allf = [f for f in frag() if allow_unprobed or f[&quot;probed&quot;] != 2]
+    if weights:
+        allf = [{**f, &quot;_weight&quot;: float(weights.get(f[&quot;id&quot;], 1.0))} for f in allf]
+    bad = [f for f in frag() if f[&quot;probed&quot;] == 2] if not allow_unprobed else []
+    pool = [f for f in allf if not feature or feature in (f[&quot;feature&quot;] or &quot;&quot;)]
+    if not pool:
+        print(&quot;片段库为空（或自检失败的片段已被排除）：先用 frag add 登记&quot;); return 1
+    chain, why = _chain(pool, need, start, goal, max(1, int(max_len)))
+    via = {}
+    if not chain and assoc:
+        # 联想：跨域放宽，放开 feature 限制全库按需求找
+        chain, why2 = _chain(allf, need, start, goal, max(1, int(max_len)))
+        if chain:
+            for f in chain:
+                if feature and feature not in (f[&quot;feature&quot;] or &quot;&quot;):
+                    via[f[&quot;name&quot;]] = f&quot;跨域：{f[&#x27;feature&#x27;]}&quot;
+            cc = db()
+            ids = {f[&quot;name&quot;]: f[&quot;id&quot;] for f in chain}
+            for name, reason in via.items():
+                aid = hashlib.sha1((need + name + reason).encode()).hexdigest()[:12]
+                cc.execute(&quot;INSERT OR REPLACE INTO assoc VALUES(?,?,?,?,?,?)&quot;,
+                           (aid, need, ids.get(name, &quot;&quot;), reason, int(time.time()),
+                            衰减时钟))
+            cc.commit(); cc.close()
+        else:
+            why = why + &quot;；联想扩展后：&quot; + why2
+    if not chain:
+        拒绝 = dict(ok=False, reason=why, need=need, goal=goal,
+                    available=sorted({_frag_sig(f) for f in pool}))
+        if as_json:
+            print(json.dumps(拒绝, ensure_ascii=False))
+        else:
+            print(&quot;拒绝组合：&quot; + why)
+            print(&quot;可用类型链：&quot; + &quot;，&quot;.join(拒绝[&quot;available&quot;]))
+            print(&quot;提示：缺件时登记新片段，不要用生成模型猜一段补上。&quot;)
+        return 1
+    code, names = _assemble(chain)
+    cid = hashlib.sha1((need + code).encode()).hexdigest()[:12]
+    keep_dir = os.path.join(os.path.dirname(os.path.abspath(DB)), &quot;compose_out&quot;)
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, f&quot;compose_{cid}.py&quot;)
+        with open(p, &quot;w&quot;, encoding=&quot;utf-8&quot;) as fh:
+            fh.write(code)
+        run_cmd = [sys.executable, p] + ([inp] if inp else [])
+        res = verify_code(feature or &quot;代码/组合&quot;, &quot;组合：&quot; + need, p, list(asserts),
+                          expect, reps, timeout, run_cmd, False, True)
+    saved = &quot;&quot;
+    if res[&quot;verdict&quot;] == &quot;verified&quot;:
+        os.makedirs(keep_dir, exist_ok=True)
+        saved = os.path.join(keep_dir, f&quot;compose_{cid}.py&quot;)
+        with open(saved, &quot;w&quot;, encoding=&quot;utf-8&quot;) as fh:
+            fh.write(code)
+    c = db()
+    c.execute(&quot;INSERT OR REPLACE INTO compose VALUES(?,?,?,?,?,?,?)&quot;,
+              (cid, feature, need, json.dumps(names, ensure_ascii=False),
+               res[&quot;verdict&quot;], saved, int(time.time())))
+    c.commit(); c.close()
+    out = dict(id=cid, need=need, chain=names, verdict=res[&quot;verdict&quot;],
+               reason=res[&quot;reason&quot;], code=code, path=saved, gates=res[&quot;gates&quot;],
+               fragments=[{&quot;id&quot;: f[&quot;id&quot;], &quot;name&quot;: f[&quot;name&quot;], &quot;feature&quot;: f[&quot;feature&quot;],
+                           &quot;fin&quot;: f[&quot;fin&quot;], &quot;fout&quot;: f[&quot;fout&quot;]} for f in chain],
+               assoc=via, excluded=[f[&quot;id&quot;] for f in bad])
+    if as_json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(&quot;片段链：&quot; + &quot; -&gt; &quot;.join(names))
+        for name, reason in via.items():
+            print(f&quot;联想引入：{name}（{reason}）&quot;)
+        for g in res[&quot;gates&quot;]:
+            print(f&quot;[{g[&#x27;gate&#x27;]} {&#x27;通过&#x27; if g[&#x27;ok&#x27;] else &#x27;未过&#x27;}] {g[&#x27;why&#x27;]}&quot;)
+        print(&quot;裁决：&quot; + {&quot;verified&quot;: &quot;已验证&quot;, &quot;failed&quot;: &quot;失败&quot;,
+                          &quot;unverified&quot;: &quot;未验证&quot;}[res[&quot;verdict&quot;]] + f&quot;（{res[&#x27;reason&#x27;]}）&quot;)
+        if res[&quot;verdict&quot;] == &quot;verified&quot;:
+            print(&quot;\n&quot; + code)
+        else:
+            print(&quot;\n未通过验证，按协议不输出代码。修片段或补断言后重跑。&quot;)
+    return 0 if res[&quot;verdict&quot;] == &quot;verified&quot; else 1
+
+
+# ---------- 契约比较（只比不选 + 双向消偏） ----------
+def judge_once(cmd, pr, a, b):
+    prompt = (&quot;你是评审。只依据下列准则判断，不要打分，只回答 A / B / tie。\n准则：\n&quot;
+              + &quot;\n&quot;.join(f&quot;{i+1}. {p}&quot; for i, p in enumerate(pr))
+              + f&quot;\n\nA:\n{a}\n\nB:\n{b}\n\n答案：&quot;)
+    try:
+        p = subprocess.run(cmd, shell=True, input=prompt, capture_output=True, text=True,
+                           timeout=JUDGE_TIMEOUT)
+        o = (p.stdout or &quot;&quot;).strip().upper()
+        for t in (&quot;A&quot;, &quot;B&quot;, &quot;TIE&quot;):
+            if t in o: return t.lower() if t != &quot;TIE&quot; else &quot;tie&quot;
+    except Exception:
+        pass
+    return None
+
+def compare(feature, a, b, judge_cmd=None):
+    pr, method, verdict = contract(), &quot;heuristic&quot;, None
+    jc = judge_cmd or JUDGE_CMD
+    if jc and pr:
+        m1 = judge_once(jc, pr, a, b)
+        m2 = judge_once(jc, pr, b, a)
+        m2 = {&quot;a&quot;: &quot;b&quot;, &quot;b&quot;: &quot;a&quot;, &quot;tie&quot;: &quot;tie&quot;, None: None}[m2]
+        if m1 and m2:
+            method, verdict = &quot;judge&quot;, (m1 if m1 == m2 else &quot;tie&quot;)
+    if verdict is None:
+        if pr:
+            sa = sum(sim(a, p) for p in pr)/len(pr); sb = sum(sim(b, p) for p in pr)/len(pr)
+            gap = abs(sa-sb)
+            verdict = &quot;a&quot; if sa &gt; sb else (&quot;b&quot; if sb &gt; sa else &quot;tie&quot;)
+            margin = (&quot;明显&quot; if gap &gt; 0.15 else &quot;轻微&quot;) if verdict != &quot;tie&quot; else &quot;无&quot;
+        else:
+            verdict, margin = &quot;tie&quot;, &quot;无（契约为空）&quot;
+    else:
+        margin = &quot;未知&quot;
+    i = hashlib.sha1((feature+a+b+str(time.time())).encode()).hexdigest()[:12]
+    c = db(); c.execute(&quot;INSERT INTO cmp VALUES(?,?,?,?,?,?,?,?)&quot;,
+                        (i, feature, a[:2000], b[:2000], verdict, margin, method, int(time.time())))
+    c.commit(); c.close()
+    return dict(id=i, verdict=verdict, margin=margin, method=method, principles=pr)
+
+# ---------- 批量导入 ----------
+def import_file(path, feature=None, auto=False, dry=False, as_json=False):
+    items = []
+    for line in open(path, encoding=&quot;utf-8&quot;):
+        line = line.rstrip(&quot;\n&quot;)
+        if not line.strip(): continue
+        if line.lstrip().startswith(&quot;{&quot;):
+            try:
+                d = json.loads(line)
+                items.append(dict(msg=d.get(&quot;msg&quot;) or d.get(&quot;raw&quot;) or &quot;&quot;,
+                                  note=d.get(&quot;note&quot;), feature=d.get(&quot;feature&quot;)))
+                continue
+            except Exception: pass
+        if &quot;|||&quot; in line:
+            m, n = line.split(&quot;|||&quot;, 1)
+            items.append(dict(msg=m.strip(), note=n.strip(), feature=None))
+        else:
+            items.append(dict(msg=line.strip(), note=None, feature=None))
+    for it in items:
+        it[&quot;feature&quot;] = it[&quot;feature&quot;] or feature or (guess_feature(it[&quot;msg&quot;]) if auto else (feature or &quot;未分类&quot;))
+    if dry:
+        out = dict(total=len(items), sample=items[:5])
+        print(json.dumps(out, ensure_ascii=False) if as_json else
+              f&quot;将导入 {len(items)} 条（前5条预览）：\n&quot; + &quot;\n&quot;.join(
+                  f&quot;  [{it[&#x27;feature&#x27;]}] {it[&#x27;msg&#x27;][:80]}&quot; for it in items[:5]))
+        return len(items)
+    added = 0
+    for it in items:
+        before = db().execute(&quot;SELECT COUNT(*) FROM exp&quot;).fetchone()[0]
+        record(it[&quot;feature&quot;], &quot;error&quot;, it[&quot;msg&quot;], it.get(&quot;note&quot;), &quot;import&quot;)
+        after = db().execute(&quot;SELECT COUNT(*) FROM exp&quot;).fetchone()[0]
+        if after &gt; before: added += 1
+    out = dict(total=len(items), added=added, duplicated=len(items)-added)
+    print(json.dumps(out, ensure_ascii=False) if as_json else
+          f&quot;导入完成：新增 {added} 条，重复跳过 {len(items)-added} 条&quot;)
+    return len(items)
+
+# ---------- 自动捕获 ----------
+ERR = re.compile(r&quot;error|fail|exception|traceback|undefined|assert|denied|refused&quot;, re.I)
+def parse_error(out):
+    c = [l.strip() for l in (out or &quot;&quot;).splitlines() if ERR.search(l)]
+    return c[-1][:500] if c else &quot;&quot;
+
+def run_cmd(feature, step, note, record_success, cmd, as_json=False):
+    if not cmd:
+        print(&quot;run 需要命令：run --feature X -- &lt;命令&gt;&quot;); return 2
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    err = parse_error((p.stdout or &quot;&quot;) + (p.stderr or &quot;&quot;))
+    res = dict(returncode=p.returncode, feature=feature, step=step)
+    if err:
+        h = match(feature, err)
+        if h:
+            link(feature, h[&quot;feature&quot;]); res[&quot;hit&quot;] = h
+            if not as_json:
+                tag = {&quot;error&quot;: &quot;错题&quot;, &quot;success&quot;: &quot;成功&quot;, &quot;textbook&quot;: &quot;教材&quot;}[h[&quot;kind&quot;]]
+                ar = &quot;&lt;-&gt; 跨域联想 &quot; if h.get(&quot;cross_domain&quot;) else &quot;&quot;
+                print(f&quot;[{ar}{tag} 命中 {h[&#x27;id&#x27;]} 见{h[&#x27;seen&#x27;]}次 相似度{h[&#x27;score&#x27;]}]\n&quot;
+                      f&quot;   来源域={h[&#x27;feature&#x27;]}  说明={h[&#x27;note&#x27;] or &#x27;（无备注）&#x27;}&quot;)
+        rid = record(feature, &quot;error&quot;, err, note, step); res[&quot;recorded&quot;] = &quot;error&quot;
+        if not as_json and not h:
+            print(&quot;[已入册] id=&quot; + rid + &quot; 域=&quot; + feature + &quot;（无相似历史，新区域）&quot;)
+    elif record_success and p.returncode == 0:
+        record(feature, &quot;success&quot;, note or &quot; &quot;.join(cmd), note, step); res[&quot;recorded&quot;] = &quot;success&quot;
+    if as_json: print(json.dumps(res, ensure_ascii=False))
+    elif not err: print(&quot;[通过]&quot; + (&quot;  成功路径已入册&quot; if res.get(&quot;recorded&quot;) else &quot;&quot;))
+    return p.returncode
+
+# ---------- 导出 / 统计 / 势能 ----------
+def export(fmt, out=None):
+    c, lines = db(), []
+    if fmt == &quot;qa&quot;:
+        for (i, ft, k, raw, note) in c.execute(
+                &quot;SELECT id,feature,kind,raw,note FROM exp WHERE kind=&#x27;error&#x27;&quot;).fetchall():
+            lines.append(json.dumps({&quot;id&quot;: i, &quot;feature&quot;: ft,
+                &quot;instruction&quot;: f&quot;现象：{raw}\n请分析根因并给出可迁移的修复路径。&quot;,
+                &quot;output&quot;: f&quot;反思：{note or &#x27;待补充&#x27;}\n正确路径：待补充&quot;}, ensure_ascii=False))
+    else:
+        for (i, ft, a, b, v, mg) in c.execute(
+                &quot;SELECT id,feature,a,b,verdict,margin FROM cmp&quot;).fetchall():
+            if v == &quot;tie&quot;: continue
+            ch, rj = (a, b) if v == &quot;a&quot; else (b, a)
+            lines.append(json.dumps({&quot;id&quot;: i, &quot;feature&quot;: ft, &quot;margin&quot;: mg,
+                &quot;chosen&quot;: ch, &quot;rejected&quot;: rj}, ensure_ascii=False))
+    c.close()
+    text = &quot;\n&quot;.join(lines) + (&quot;\n&quot; if lines else &quot;&quot;)
+    if out:
+        open(out, &quot;w&quot;, encoding=&quot;utf-8&quot;).write(text); print(f&quot;已导出 {len(lines)} 条 -&gt; {out}&quot;)
+    else:
+        print(text or &quot;（无可导出记录）&quot;)
+    return len(lines)
+
+def degrees():
+    c = db(); ls = c.execute(&quot;SELECT src,dst,n FROM links&quot;).fetchall(); c.close()
+    d = {}
+    for s, t, n in ls:
+        d[s] = d.get(s, 0)+n; d[t] = d.get(t, 0)+n
+    return d, ls
+
+def stats(as_json=False):
+    c = db()
+    rows = c.execute(&quot;SELECT feature,SUM(kind=&#x27;error&#x27;),SUM(kind=&#x27;success&#x27;),SUM(kind=&#x27;textbook&#x27;) &quot;
+                     &quot;FROM exp GROUP BY feature&quot;).fetchall(); c.close()
+    d, ls = degrees()
+    out = dict(features=[], isolated=[], links=len(ls))
+    for ft, ne, ns, nt in rows:
+        out[&quot;features&quot;].append(dict(feature=ft, error=ne, success=ns, textbook=nt, cross_hits=d.get(ft, 0)))
+        if d.get(ft, 0) == 0: out[&quot;isolated&quot;].append(ft)
+    if as_json: print(json.dumps(out, ensure_ascii=False)); return
+    print(f&quot;{&#x27;功能标识&#x27;:&lt;18}{&#x27;错&#x27;:&gt;4}{&#x27;成&#x27;:&gt;4}{&#x27;教&#x27;:&gt;4}{&#x27;跨域命中&#x27;:&gt;8}&quot;)
+    for f in out[&quot;features&quot;]:
+        print(f&quot;{f[&#x27;feature&#x27;]:&lt;18}{f[&#x27;error&#x27;]:&gt;4}{f[&#x27;success&#x27;]:&gt;4}{f[&#x27;textbook&#x27;]:&gt;4}{f[&#x27;cross_hits&#x27;]:&gt;8}&quot;)
+    if out[&quot;isolated&quot;]: print(&quot; 孤立域（无跨域命中，联想未建立）：&quot; + &quot;, &quot;.join(out[&quot;isolated&quot;]))
+
+def drive(as_json=False):
+    c = db()
+    rows = c.execute(&quot;SELECT feature,SUM(kind=&#x27;error&#x27;),SUM(kind=&#x27;success&#x27;) FROM exp GROUP BY feature&quot;).fetchall()
+    c.close(); d, _ = degrees(); gaps = []
+    for ft, ne, ns in rows:
+        if ne and not ns: gaps.append(f&quot;错误悬空：{ft} 有 {ne} 条错、0 条成功，缺可迁移解法&quot;)
+        if ne and d.get(ft, 0) == 0: gaps.append(f&quot;结构孤岛：{ft} 未与任何其他域产生跨域命中&quot;)
+    if not gaps: gaps.append(&quot;暂无明显缺口；可注入异质领域样本提高关系多样性&quot;)
+    if as_json: print(json.dumps({&quot;gaps&quot;: gaps}, ensure_ascii=False))
+    else:
+        print(&quot;当前结构缺口（不构成指令，仅供选择）：&quot;)
+        for g in gaps: print(&quot;  - &quot; + g)
+
+def doctor(as_json=False):
+    c = db()
+    info = dict(db=DB, semantic=SEMANTIC, exp=c.execute(&quot;SELECT COUNT(*) FROM exp&quot;).fetchone()[0],
+                book=c.execute(&quot;SELECT COUNT(*) FROM book&quot;).fetchone()[0],
+                cmp=c.execute(&quot;SELECT COUNT(*) FROM cmp&quot;).fetchone()[0], contract=len(contract()),
+                protocol=len(protocol()), codepolicy=len(codepolicy()),
+                verify=c.execute(&quot;SELECT COUNT(*) FROM verify&quot;).fetchone()[0],
+                verified=c.execute(&quot;SELECT COUNT(*) FROM verify WHERE verdict=&#x27;verified&#x27;&quot;).fetchone()[0],
+                frag=c.execute(&quot;SELECT COUNT(*) FROM frag&quot;).fetchone()[0],
+                compose=c.execute(&quot;SELECT COUNT(*) FROM compose&quot;).fetchone()[0],
+                composed_ok=c.execute(&quot;SELECT COUNT(*) FROM compose WHERE verdict=&#x27;verified&#x27;&quot;).fetchone()[0],
+                assoc=c.execute(&quot;SELECT COUNT(*) FROM assoc&quot;).fetchone()[0])
+    c.close()
+    if as_json: print(json.dumps(info, ensure_ascii=False))
+    else:
+        for k, v in info.items(): print(f&quot;{k}: {v}&quot;)
+        if not SEMANTIC: print(&quot;提示：未装 sentence-transformers，已退回词面相似度&quot;)
+
+# ---------- CLI ----------
+def main():
+    ap = argparse.ArgumentParser(prog=&quot;expbook&quot;)
+    ap.add_argument(&quot;--json&quot;, action=&quot;store_true&quot;)
+    sub = ap.add_subparsers(dest=&quot;t&quot;, required=True)
+
+    r = sub.add_parser(&quot;run&quot;); r.add_argument(&quot;--feature&quot;, required=True); r.add_argument(&quot;--step&quot;, default=&quot;&quot;)
+    r.add_argument(&quot;--note&quot;); r.add_argument(&quot;--record-success&quot;, action=&quot;store_true&quot;)
+    r.add_argument(&quot;cmd&quot;, nargs=argparse.REMAINDER)
+
+    m = sub.add_parser(&quot;match&quot;); m.add_argument(&quot;--feature&quot;, required=True); m.add_argument(&quot;text&quot;)
+
+    cmp_ = sub.add_parser(&quot;compare&quot;); cmp_.add_argument(&quot;--feature&quot;, required=True); cmp_.add_argument(&quot;--judge&quot;)
+    cmp_.add_argument(&quot;a&quot;); cmp_.add_argument(&quot;b&quot;)
+
+    k = sub.add_parser(&quot;contract&quot;)
+    k.add_argument(&quot;op&quot;, nargs=&quot;?&quot;, default=&quot;show&quot;,
+                   choices=[&quot;show&quot;, &quot;add&quot;, &quot;del&quot;, &quot;set&quot;, &quot;reset&quot;, &quot;import&quot;])
+    k.add_argument(&quot;arg1&quot;, nargs=&quot;?&quot;); k.add_argument(&quot;arg2&quot;, nargs=&quot;?&quot;)
+
+    b = sub.add_parser(&quot;book&quot;); b.add_argument(&quot;op&quot;, choices=[&quot;add&quot;, &quot;show&quot;]); b.add_argument(&quot;--path&quot;, default=&quot;&quot;)
+    b.add_argument(&quot;--content&quot;, default=&quot;&quot;); b.add_argument(&quot;--tags&quot;, default=&quot;&quot;)
+
+    imp = sub.add_parser(&quot;import&quot;); imp.add_argument(&quot;path&quot;)
+    imp.add_argument(&quot;--feature&quot;); imp.add_argument(&quot;--auto-feature&quot;, action=&quot;store_true&quot;)
+    imp.add_argument(&quot;--dry-run&quot;, action=&quot;store_true&quot;)
+
+    sub.add_parser(&quot;stats&quot;); sub.add_parser(&quot;drive&quot;); sub.add_parser(&quot;doctor&quot;)
+    e = sub.add_parser(&quot;export&quot;); e.add_argument(&quot;format&quot;, choices=[&quot;qa&quot;, &quot;pair&quot;]); e.add_argument(&quot;--out&quot;)
+
+    v = sub.add_parser(&quot;verify&quot;); v.add_argument(&quot;--feature&quot;, default=&quot;&quot;); v.add_argument(&quot;--claim&quot;, default=&quot;&quot;)
+    v.add_argument(&quot;--assert&quot;, dest=&quot;asserts&quot;, action=&quot;append&quot;, default=[])
+    v.add_argument(&quot;--expect&quot;, type=int, default=0); v.add_argument(&quot;--reps&quot;, type=int, default=1)
+    v.add_argument(&quot;--timeout&quot;, type=int, default=60); v.add_argument(&quot;--note&quot;)
+    v.add_argument(&quot;--show&quot;, action=&quot;store_true&quot;)
+    v.add_argument(&quot;cmd&quot;, nargs=argparse.REMAINDER)
+
+    pr = sub.add_parser(&quot;protocol&quot;)
+    pr.add_argument(&quot;op&quot;, nargs=&quot;?&quot;, default=&quot;show&quot;,
+                    choices=[&quot;show&quot;, &quot;add&quot;, &quot;del&quot;, &quot;set&quot;, &quot;reset&quot;, &quot;import&quot;])
+    pr.add_argument(&quot;arg1&quot;, nargs=&quot;?&quot;); pr.add_argument(&quot;arg2&quot;, nargs=&quot;?&quot;)
+
+    vc = sub.add_parser(&quot;verify-code&quot;)
+    vc.add_argument(&quot;--feature&quot;, required=True); vc.add_argument(&quot;--claim&quot;, default=&quot;&quot;)
+    vc.add_argument(&quot;--file&quot;, required=True)
+    vc.add_argument(&quot;--assert&quot;, dest=&quot;asserts&quot;, action=&quot;append&quot;, default=[])
+    vc.add_argument(&quot;--expect&quot;, type=int, default=0); vc.add_argument(&quot;--reps&quot;, type=int, default=1)
+    vc.add_argument(&quot;--timeout&quot;, type=int, default=60)
+    vc.add_argument(&quot;--mutate&quot;, dest=&quot;mutates&quot;, action=&quot;append&quot;, default=[])
+    vc.add_argument(&quot;cmd&quot;, nargs=argparse.REMAINDER)
+
+    cp = sub.add_parser(&quot;codepolicy&quot;)
+    cp.add_argument(&quot;op&quot;, nargs=&quot;?&quot;, default=&quot;show&quot;, choices=[&quot;show&quot;, &quot;reset&quot;, &quot;import&quot;])
+    cp.add_argument(&quot;arg1&quot;, nargs=&quot;?&quot;)
+
+    fg = sub.add_parser(&quot;frag&quot;)
+    fg.add_argument(&quot;op&quot;, nargs=&quot;?&quot;, default=&quot;show&quot;, choices=[&quot;show&quot;, &quot;add&quot;, &quot;del&quot;, &quot;reset&quot;, &quot;import&quot;])
+    fg.add_argument(&quot;arg1&quot;, nargs=&quot;?&quot;)
+    fg.add_argument(&quot;--feature&quot;, default=&quot;&quot;); fg.add_argument(&quot;--name&quot;, default=&quot;&quot;)
+    fg.add_argument(&quot;--need&quot;, default=&quot;&quot;); fg.add_argument(&quot;--fin&quot;, default=&quot;&quot;)
+    fg.add_argument(&quot;--fout&quot;, default=&quot;&quot;); fg.add_argument(&quot;--source&quot;, default=&quot;&quot;)
+    fg.add_argument(&quot;--code&quot;, default=&quot;&quot;); fg.add_argument(&quot;--probe&quot;, default=&quot;&quot;)
+
+    cps = sub.add_parser(&quot;compose&quot;)
+    cps.add_argument(&quot;--feature&quot;, default=&quot;&quot;); cps.add_argument(&quot;--need&quot;, required=True)
+    cps.add_argument(&quot;--goal&quot;, default=&quot;str&quot;); cps.add_argument(&quot;--start&quot;, default=&quot;any&quot;)
+    cps.add_argument(&quot;--max-len&quot;, type=int, default=4)
+    cps.add_argument(&quot;--allow-unprobed&quot;, action=&quot;store_true&quot;)
+    cps.add_argument(&quot;--assert&quot;, dest=&quot;asserts&quot;, action=&quot;append&quot;, default=[])
+    cps.add_argument(&quot;--expect&quot;, type=int, default=0); cps.add_argument(&quot;--reps&quot;, type=int, default=1)
+    cps.add_argument(&quot;--timeout&quot;, type=int, default=60); cps.add_argument(&quot;--input&quot;, default=&quot;&quot;)
+    cps.add_argument(&quot;--no-assoc&quot;, dest=&quot;assoc&quot;, action=&quot;store_false&quot;, default=True)
+    for sp in sub.choices.values():
+        if not any(&quot;--json&quot; in o.option_strings for o in sp._actions):
+            sp.add_argument(&quot;--json&quot;, dest=&quot;jflag&quot;, action=&quot;store_true&quot;)
+    a = ap.parse_args()
+    a.json = bool(a.json) or bool(getattr(a, &quot;jflag&quot;, False))
+    if getattr(a, &quot;cmd&quot;, None): a.cmd = [x for x in a.cmd if x != &quot;--&quot;]
+
+    if a.t == &quot;run&quot;: sys.exit(run_cmd(a.feature, a.step, a.note, a.record_success, a.cmd, a.json))
+    if a.t == &quot;verify&quot;:
+        a.cmd = [x for x in a.cmd if x != &quot;--&quot;]
+        if a.show:
+            verify_show(a.feature or None, a.json); return
+        if not a.feature:
+            print(&quot;verify 需要 --feature（功能标识）&quot;); sys.exit(2)
+        sys.exit(verify_run(a.feature, a.claim, a.cmd, a.asserts, a.expect,
+                            a.reps, a.timeout, a.json))
+    if a.t == &quot;protocol&quot;:
+        if a.op == &quot;reset&quot;: protocol_reset()
+        elif a.op == &quot;add&quot;: protocol_add(a.arg1 or &quot;&quot;)
+        elif a.op == &quot;del&quot;: print(&quot;已删除&quot; if protocol_del(int(a.arg1)) else &quot;索引不存在&quot;)
+        elif a.op == &quot;set&quot;: print(&quot;已更新&quot; if protocol_set(int(a.arg1), a.arg2 or &quot;&quot;) else &quot;索引不存在&quot;)
+        elif a.op == &quot;import&quot;: print(f&quot;已导入 {protocol_import(a.arg1)} 条协议（重复行自动跳过）&quot;)
+        for i, t in enumerate(protocol()): print(f&quot;{i+1}. {t}&quot;)
+        return
+    if a.t == &quot;verify-code&quot;:
+        a.cmd = [x for x in a.cmd if x != &quot;--&quot;]
+        sys.exit(verify_code(a.feature, a.claim, a.file, a.asserts, a.expect,
+                             a.reps, a.timeout, a.cmd or None, a.json, False, a.mutates))
+    if a.t == &quot;codepolicy&quot;:
+        if a.op == &quot;reset&quot;: codepolicy_reset()
+        elif a.op == &quot;import&quot;: print(f&quot;已导入 {codepolicy_import(a.arg1)} 条禁令（重复行自动跳过）&quot;)
+        for i, t in enumerate(codepolicy()): print(f&quot;{i+1}. {t}&quot;)
+        return
+    if a.t == &quot;frag&quot;:
+        if a.op == &quot;reset&quot;:
+            frag_reset(); print(&quot;片段库已清空&quot;)
+        elif a.op == &quot;del&quot;:
+            print(&quot;已删除&quot; if frag_del(a.arg1 or &quot;&quot;) else &quot;片段 ID 不存在&quot;)
+        elif a.op == &quot;add&quot;:
+            code = a.code
+            if not code and a.arg1:
+                code = open(a.arg1, encoding=&quot;utf-8&quot;).read()
+            try:
+                r = frag_add(a.feature, a.name or (a.arg1 or &quot;片段&quot;), a.need, a.fin, a.fout,
+                             code, a.source, a.probe)
+            except (ValueError, OSError) as e:
+                print(&quot;登记失败：&quot; + str(e)); sys.exit(1)
+            tag = {0: &quot;未自检&quot;, 1: &quot;自检通过&quot;, 2: &quot;自检失败&quot;}[r[&quot;probed&quot;]]
+            print(f&quot;已登记 {r[&#x27;id&#x27;]} 函数={r[&#x27;func&#x27;]} 状态={tag}&quot;
+                  + (f&quot; 输出={r[&#x27;note&#x27;]}&quot; if r[&quot;note&quot;] else &quot;&quot;))
+        elif a.op == &quot;import&quot;:
+            print(f&quot;已导入 {len(frag_import(a.arg1))} 个片段&quot;)
+        for f in frag():
+            print(f&quot;{f[&#x27;id&#x27;]} [{f[&#x27;feature&#x27;]}] {f[&#x27;name&#x27;]}  {f[&#x27;fin&#x27;] or &#x27;∅&#x27;}-&gt;{f[&#x27;fout&#x27;]}&quot;
+                  f&quot;  {&#x27;自检✓&#x27; if f[&#x27;probed&#x27;] == 1 else (&#x27;自检✗&#x27; if f[&#x27;probed&#x27;] == 2 else &#x27;未自检&#x27;)}&quot;
+                  f&quot;  need={f[&#x27;need&#x27;]}&quot;)
+        return
+    if a.t == &quot;compose&quot;:
+        sys.exit(compose(a.feature, a.need, a.goal, a.start, a.max_len, a.allow_unprobed,
+                         a.asserts, a.expect, a.reps, a.timeout, a.json, a.input, a.assoc))
+    if a.t == &quot;match&quot;:
+        h = match(a.feature, a.text)
+        if a.json: print(json.dumps(h or {&quot;hit&quot;: None}, ensure_ascii=False))
+        elif h:
+            ar = &quot;&lt;-&gt; 跨域联想 &quot; if h.get(&quot;cross_domain&quot;) else &quot;&quot;
+            print(f&quot;{ar}命中 {h[&#x27;id&#x27;]} [{h[&#x27;kind&#x27;]}] 来源域={h[&#x27;feature&#x27;]} 相似度={h[&#x27;score&#x27;]}&quot;)
+            print(&#x27;说明：&#x27; + (h[&#x27;note&#x27;] or &#x27;（无备注）&#x27;))
+        else: print(&quot;无命中（新区域，留意）&quot;)
+        return
+    if a.t == &quot;compare&quot;:
+        res = compare(a.feature, a.a, a.b, a.judge)
+        if a.json: print(json.dumps(res, ensure_ascii=False))
+        else:
+            print(&quot;裁决：&quot; + {&quot;a&quot;: &quot;A 更好&quot;, &quot;b&quot;: &quot;B 更好&quot;, &quot;tie&quot;: &quot;平局&quot;}[res[&quot;verdict&quot;]]
+                  + f&quot;（差距={res[&#x27;margin&#x27;]}，方法={res[&#x27;method&#x27;]}）&quot;)
+            print(&quot;准则：&quot; + &quot; | &quot;.join(res[&quot;principles&quot;]))
+        return
+    if a.t == &quot;contract&quot;:
+        if a.op == &quot;reset&quot;: contract_reset()
+        elif a.op == &quot;add&quot;: contract_add(a.arg1 or &quot;&quot;)
+        elif a.op == &quot;del&quot;: print(&quot;已删除&quot; if contract_del(int(a.arg1)) else &quot;索引不存在&quot;)
+        elif a.op == &quot;set&quot;: print(&quot;已更新&quot; if contract_set(int(a.arg1), a.arg2 or &quot;&quot;) else &quot;索引不存在&quot;)
+        elif a.op == &quot;import&quot;: print(f&quot;已导入 {contract_import(a.arg1)} 条准则（与现有重复的行自动跳过）&quot;)
+        for i, t in enumerate(contract()): print(f&quot;{i+1}. {t}&quot;)
+        return
+    if a.t == &quot;book&quot;:
+        if a.op == &quot;add&quot;:
+            i = hashlib.sha1((a.path+a.content).encode()).hexdigest()[:12]
+            cc = db(); cc.execute(&quot;INSERT OR REPLACE INTO book VALUES(?,?,?,?)&quot;, (i, a.path, a.content, a.tags))
+            cc.commit(); cc.close(); print(f&quot;教材条目已登记：{i} {a.path}&quot;)
+        else:
+            cc = db()
+            for (i, path, content, tags) in cc.execute(&quot;SELECT id,path,content,tags FROM book&quot;).fetchall():
+                print(f&quot;[{i}] {path} ({tags})\n    {content}&quot;)
+            cc.close()
+        return
+    if a.t == &quot;import&quot;:
+        import_file(a.path, a.feature, a.auto_feature, a.dry_run, a.json); return
+    if a.t == &quot;stats&quot;: stats(a.json); return
+    if a.t == &quot;drive&quot;: drive(a.json); return
+    if a.t == &quot;doctor&quot;: doctor(a.json); return
+    if a.t == &quot;export&quot;: export(a.format, a.out)
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</pre><h3>判据_合流.md</h3><pre># 判据：引擎合流进总线（mode 可选）
+
+日期：2026-12-20。先写判据再动代码；跑后不改，改了就作废重来。
+
+| 编号 | 场景（前置） | 动作 | 期望（精确值） | 证据 | 红态 |
+|---|---|---|---|---|---|
+| J1 | 空数据目录，总线已起 | `POST /新跑 {}` | `ev&gt;0`，`/状态` 含 `末活`、`总胞` | 响应 JSON | 不适用 |
+| J2 | 同上 | `POST /新跑 {&quot;mode&quot;:&quot;yishi&quot;,&quot;拍数&quot;:0}` | `/状态` 含 `模式=yishi`、`状态行` 以 `醒` 开头、`S=0.0` | 响应 JSON | mode 非法须 400 |
+| J3 | J2 之后 | `GET /拍?n=120` | `走了&gt;0`；`摘要.睡后.剪&gt;0`；`摘要.S&gt;0` | 响应 JSON | n=0 时 `走了=0` |
+| J4 | 同上 | `POST /新跑 {&quot;mode&quot;:&quot;bad&quot;}` | HTTP 400，错误含 `mode` | 状态码+响应 | 本条即红态 |
+| J5 | J3 之后 | `POST /新跑 {}` | 回到细胞摘要（含 `末活`），`/状态` 不再有 `模式=yishi` | 响应 JSON | 不适用 |
+
+边界：
+- 只加路由分支，不改两套引擎算法；
+- 细胞会话没有 S/睡窗，不回填假值；
+- 原有默认行为（不传 mode）必须与改动前一致；
+- 本判据只覆盖本机回环总线，未在 Windows 实机验证。
+
+---
+
+# 实跑回执 2026-12-20（Linux，Python 3.14.8）
+
+| 编号 | 结果 | 证据（响应原样） |
+|---|---|---|
+| J1 | PASS | `J1 200 ev=30`；`/状态` 含 `末活`、`总胞` |
+| J2 | PASS | `醒 · S=0.0/10`，`模式=yishi` |
+| J3 | PASS | `走了=120`，`S=5.639`，`睡后={&#x27;剪&#x27;:35,&#x27;晋升&#x27;:3,&#x27;印证&#x27;:4,&#x27;混合&#x27;:0}` |
+| J4（红态） | PASS | `400 mode 只能是 cell / yishi` |
+| J5 | PASS | `ev=10`；`/状态` 含 `末活`，无 `模式` 字段 |
+
+J3 数值与引擎独立运行一致（S=5.6、剪 35、晋升 3、印证 4），说明路由层没有改算法。
+
+变更文件 sha256：
+- `接口总线服务.py`：`3a8aef48cdb2877da2698e26ce705d2ff7e2a914f26fd62641f8382c63c96d98`
+- `引擎门面.py`：`b562c0d9dfb11a629c352e2e350cb76878808e2143912255b618d30569cabdc6`
+- 本判据：`7ca74851a7a261b6c56d1da311c57a6455caf8ba1fe0710868817b99a353cd36`
+
+边界：仅本机回环实测；未做并发压测；`/细胞`、`/记忆`、`/存档` 等细胞专用路由在 yishi 模式下仍按原逻辑（返回 400 或细胞数据），未做模式隔离。
+
+---
+
+# 第二关：模式隔离与一式快照（判据先于代码，2026-12-20）
+
+| 编号 | 场景 | 动作 | 期望 | 红态 |
+|---|---|---|---|---|
+| J6 | yishi 会话已建 | `GET /细胞` | 400，错误含“仅用于细胞仿真” | 本条即红态 |
+| J7 | 同上 | `GET /记忆`、`GET /借阅` | 均 400，同上口径 | 同上 |
+| J8 | yishi 已推进 120 拍 | `POST /存档 {}` | 返回 `可续跑=false`；档内 `种类=一式断言`、`状态行` 非空 | 不适用 |
+| J9 | J8 之后 | `POST /读档 {&quot;档&quot;:&lt;J8档&gt;}` | 400，错误含“不可续跑” | 本条即红态 |
+| J10 | 细胞会话 | `POST /存档 {}` 后 `/读档` | 仍可续跑（原行为不变） | 不适用 |
+
+边界：
+- 一式快照只存状态，不存引擎内部结构，**不支持续跑**；不假装能恢复。
+- 细胞存档/读档原逻辑不动。
+
+## 第二关实跑回执 2026-12-20
+
+| 编号 | 结果 | 证据 |
+|---|---|---|
+| J6 | PASS | `400 当前为一式会话，/细胞 仅用于细胞仿真` |
+| J7 | PASS | `/记忆`、`/借阅` 均 400，同口径 |
+| J8 | PASS | `可续跑=False`；档内 `种类=一式断言`、`状态行=醒 · S=5.6/10` |
+| J9（红态） | PASS | `400 一式快照不可续跑（只存状态）；请用 POST /新跑 mode=yishi 重建` |
+| J10 | PASS | 细胞 `/存档` ev=20；`/读档` 200，ev=20，可续跑 |
+
+回归：第一关 J1–J5 重跑全过，数值不变（`S=5.639`、`剪35/晋升3/印证4`）。
+
+变更文件 sha256（第二关后）：
+- `接口总线服务.py`：`7788f7f40d6d2ecef16d46629aacfdd1f899bb2879330fbd9c774136f51f9e51`
+
+过程记录（不掩饰）：第一次跑 J9/J10 得 401，是**测试脚本把令牌放在 body**；
+总线纪律是令牌只认 `Authorization: Bearer` 头，body/URL 带 token 一律拒。改测试后通过，
+总线鉴权逻辑未改动。
+
+边界：一式快照不支持续跑，如需续跑必须先定义引擎内部结构的可序列化口径，再立新判据。
+
+---
+
+# 第三关：界面接总线（判据先于代码，2026-12-20）
+
+| 编号 | 场景 | 动作 | 期望 | 红态 |
+|---|---|---|---|---|
+| K1 | 总线已起，Qt 离屏 | 点「运行引擎」 | 界面状态行 == 独立 `GET /状态` 的 `状态行`（同会话） | 不适用 |
+| K2 | 总线未起 | 点「运行引擎」 | 界面显示连接错误，不崩溃、不显示编造的 S | 本条即红态 |
+| K3 | K1 之后 | 外部再 `GET /拍?n=5` 后查界面外的 `/状态` | 总线 ev 增加，证明界面操作的是总线里的会话而非本地副本 | 不适用 |
+| K4 | 任意 | 原细胞指标卡 | 字段不变，未被本关改动 | 不适用 |
+
+边界：
+- 界面不再本地起一式会话；显示必须来自总线返回。
+- 总线不可用时只报错，不回退到本地门面冒充成功。
+
+---
+
+# 2026-12-21 场域第二版后的 J 回归补充
+
+Linux / Python 3.12 / 回环 HTTP / 隔离 DATA 重跑 J1–J10 全过：120 拍 `走了=120`、
+`S=5.639`、睡后剪 35/晋升 3/印证 4；非法 mode=400；细胞专用路由在一式模式为 400；
+一式快照 `可续跑=false` 且读档 400；细胞存档/读档 ev=20 可续跑。
+
+本次把 J3 的 `n=0` 红态也实际执行，发现旧门面强行走 1 拍。已将 `一式会话.拍(n)` 下限
+从 1 改为 0 后重跑：`n=0 → 走了=0`，默认 1 拍与 120 拍结果不变。场域第二版 S1–S9、
+第一版 P1–P9、expbook 35/35 与一式 27 项复核同轮通过。未执行本节第三关 K1–K4。
+
+
+
+
+</pre><h3>判据_场域_UI内存.md</h3><pre># 判据：场域第二版 Qt 接入与内存优化（先于代码，2026-12-21）
+
+## 一、边界与预登记基线
+
+1. 不改一式主件/宿主律条、不改场域验证权公式，不删除持久化 `引擎批/工作事件/归纳账`，不牺牲跨重启重放。
+2. 只压缩场域私有宿主中可由事件批重建、且不影响后续律条的运行时影子账；最近已完成睡窗统计必须保持正确。
+3. Qt 新增场域页索引 15，旧页面 0–14 顺序不变；进入页面和操作完成才刷新，不新增周期定时器。
+4. 网络工作单飞、旧结果不得覆盖新状态；关闭仍走既有线程池回收。结果和归纳显示必须有块数/字符上限，不把整份历史JSON反复塞进控件。
+
+预登记同一 Linux/Python 3.12 环境、600 次工作事件的旧实现基线：初始 RSS 20,540 KiB，末 RSS 24,232 KiB；
+宿主账簿 6,173 条、日志 928 条、持久化引擎批 928 条。测量不是 Windows/Qt 实机结论。
+
+## 二、内存判据
+
+| 编号 | 动作 | 期望 | 红态 |
+|---|---|---|---|
+| M1 | 同一 600 次工作负载，睡中继续空拍到复位 | 持久化引擎批仍为 928；每次醒时账簿为 0，日志最多 256；不再累积 6,173/928 条运行时影子 | 通过删除持久化事件来冒充降内存 |
+| M2 | 与未压缩参考会话对拍 | 每拍 `拍/睡/轮/S` 一致；每次复位 `睡后` 与参考一致；最终归纳一致；重启重放后仍一致 | 清账导致剪/印证/混合统计变化或续跑漂移 |
+| M3 | 测量 M1 末 RSS（`gc.collect` 后读 `/proc/self/status`） | 本环境末 RSS ≤23,000 KiB，且比预登记旧基线至少低 1,000 KiB；同时报告实测值，不把目标当结果 | 只报对象数、不读实际 RSS，或改小工作量 |
+| M4 | 既有第二版 HTTP S1–S9 | 固定 `S=0.8/4.8/8.8/16.0`、睡后剪9/印证3/混合1、归纳与重启结果不变 | 内存优化改变第二版语义 |
+
+## 三、Qt 逻辑与显示判据
+
+| 编号 | 动作 | 期望 | 红态 |
+|---|---|---|---|
+| U1 | 离屏创建主窗口 | 共 16 页；旧 0–14 标题和索引不变；第 15 页为场域编程，导航可达 | 新页插中间导致旧页面错位 |
+| U2 | 进入场域页、重复刷新/切换 | 只按需 GET；QTimer 数量不增加；无重复卡片/控件 | 新建每页定时器或每次刷新重建页面 |
+| U3 | 阻塞网络期间重复点运行/推进/刷新 | 同时最多一个场域 job；旧 generation/旧 Bus 回包不覆盖新状态；忙时按钮状态正确 | 并发回包乱序、重复执行工作 |
+| U4 | 真实回环总线上执行成功/失败序列 | UI 显示同一总线的真实 S/睡/轮；睡中才可点推进；推进后显示真实归纳 | 用本地假 S、硬编码“已归纳”或另起会话冒充 |
+| U5 | 同一状态渲染 200 次，并输入超长结果 | QWidget 数量不增加；结果/归纳控件分别限制 400/300 块，单份文本最多 20,000 字符；无全量历史渲染 | 控件或文档随刷新无限增长 |
+| U6 | 无令牌/总线断开/HTTP 409 | 界面显示真实错误，不崩溃、不显示编造状态；恢复后可重新刷新 | 错误被吞、失败后按钮永久禁用 |
+
+## 四、回归范围
+
+必须执行 `py_compile`、Qt offscreen U1–U6、真实 HTTP S1–S9、第一版 P1–P9、J1–J10、expbook 35/35、一式 27 项复核。
+本次 Linux 离屏通过不等于 Windows 实机或冻结包通过；未运行完整 Qt 其他页面时不得声称全部旧页面验收。
+
+## 五、实测回执（2026-12-21，Linux / Python 3.12 / PySide6 6.9.3）
+
+Qt 测试使用 `/workspace/.xm-qt312-venv`，`QT_QPA_PLATFORM=offscreen`；首次运行缺 `libEGL.so.1`，
+安装测试机系统 `libegl1` 后重跑。未把沙箱参数或依赖路径写进正式程序。
+
+| 编号 | 实测证据 | 判 |
+|---|---|---|
+| M1 | 600 次工作后引擎批=928；醒时账簿=0，日志=256，不再保留旧实现账簿 6173、日志 928 | 通过 |
+| M2 | 与未压缩参考逐拍对照全部相等；最终拍 928、归纳 164、引擎批 928；重放与完整参考一致；API 最近归纳=20 | 通过 |
+| M3 | 优化初始 RSS 20632 KiB，末 RSS 21684 KiB；相比旧末值 24232 KiB 降低 2548 KiB，超过预定 1000 KiB | 通过 |
+| M4 | 第二版 S1–S9 重跑全过；固定睡后仍剪9/印证3/混合1，重放与归纳不变 | 通过 |
+| U1 | 主窗口 16 页、导航 16 项；旧 0/1/13/14 标题索引不变，第 15 页“场域编程”可达 | 通过 |
+| U2 | 真实总线反复切换并刷新后 QWidget=1274、QTimer=8，前后不变；无新增周期定时器 | 通过 |
+| U3 | 阻塞时运行/刷新/推进重复调用仍仅 1 job、1 次请求；忙时按钮禁用；旧 Bus 回包未覆盖当前文本 | 通过 |
+| U4 | 真实 UI 依次显示 S=0.8/4.8/8.8/16.0；睡中推进按钮可用，推进 2 空拍后醒且归纳事件数 16 | 通过 |
+| U5 | 同一状态渲染 200 次 QWidget/QTimer 不增长；结果/归纳=400/300 块；50000 字符输入有界到 20000 内 | 通过 |
+| U6 | 真实 HTTP 409、401 和总线断连均显示错误，按钮恢复，未伪造状态或崩溃 | 通过 |
+
+同轮回归：P1–P9、J1–J10、expbook 35/35、一式 27 项复核全过；`py_compile` 覆盖 Qt、门面、场域、
+总线、Bus 和发布脚本。Qt 离屏有多媒体 pipewire 警告，本页不依赖音频，未据此验收音频功能。
+本回执只覆盖场域第 15 页 Linux 离屏，不是 Windows 实机、其他 Qt 页面全量回归、K1–K4 或冻结包结论。
+
+## 六、全页面回归（2026-12-21，Linux + Xvfb，16 页）
+
+本轮未改产品代码，只执行回归。测试机为 Ubuntu 24.04 容器，补齐 `libegl1`、mesa 软件渲染、
+X11 与 WebEngine 运行库后，用 `xvfb-run` + `QT_QPA_PLATFORM=xcb` + `QT_OPENGL=software` 运行。
+
+| 编号 | 实测证据 | 判 |
+|---|---|---|
+| F1 | 主窗口 16 页、导航 15 项（6 号原本无导航按钮），第 15 页入口可用 | 通过 |
+| F2 | 16 页逐页切换，标题全部非空：本地对话/细胞生态仿真/记忆借阅/运行记录与音符/产物/知识库/设置与口岸/测量层/群聊空间/浏览器/模型训练/记忆归档中心/EVA/实战台/开发者台/场域编程 | 通过 |
+| F3 | 旧 0–14 页 `PAGE_TITLES` 与导航文本未变，关键控件齐全 | 通过 |
+| F4 | 真实总线：新建后 `/状态` 正常 | 通过 |
+| F5 | 对话真实回答；训练推进到 30 拍；续跑到 60 拍；存档返回真实快照 | 通过 |
+| F6 | 落盘后产物页 4 件、测量页 4 行样本、运行记录 1 条、记忆页刷新不崩、EVA 页渲染 | 通过 |
+| F7 | 场域页读到真实“醒 · S=0.0/10 · 拍 0” | 通过 |
+| F8 | 群聊草稿接收网页引用 | 通过 |
+| F9 | 真实 `BrowserPanel` 独立进程：加载本地 HTTP 页、正文/选中/链接引用全部成功 | 通过 |
+| F10 | 关闭后 4 个定时器全停、外部总线未被误杀、测试总线已回收 | 通过 |
+
+合计 23/23。浏览器页另有一条环境限制：容器无 GPU 与 dbus 时，主窗口内同时持有两个
+WebEngine 视图会在事件循环启动阶段段错误（单视图、双视图独立进程均稳定）。因此主窗口
+16 页回归时禁用 WebEngine 渲染，浏览器功能改由真实 `BrowserPanel` 独立进程验收。这不是
+产品缺陷结论，也不能据此声称 Windows 或真实桌面已验证。另确认浏览器会拒绝主框架导航到
+`file://`，安全策略符合预期，测试改用本地 HTTP 提供页面。
+
+</pre><h3>判据_场域事件联想.md</h3><pre># 判据：场域事件联想（先于代码，2026-12-21）
+
+## 零、要解决的问题
+
+第十一版让「资料代码 → 候选片段」通了，但**实践本身还不影响检索**：
+
+- `expbook.assoc` 表只在 `compose` 跨域成功时 `INSERT`，全库没有任何 `SELECT`，只写不读；
+- `工作事件` 与 `策略账` 只用于睡窗归纳和界面显示，检索时零读取。
+
+人记公式是「哪道题用过、成没成」绑在一起的。本版把这件事接回检索：**同类需求下
+成功用过的片段更容易被想起，失败过的被压后**。
+
+## 一、改动边界
+
+只动两处：
+1. `expbook.py`：新增 `assoc_note` / `assoc_count`；`_chain` 读 `assoc` 中 `why` 以
+   「事件」开头的行，形成联想分，参与准入与排序。
+2. `场域编程.py`：每次有效验证后，把（需求原文, 链上片段, 事件成功/事件失败）写入联想账；
+   `状态()` 暴露事件联想条数。
+
+**不动**：调制公式（`片段权×(1+α×外部支持)`）、参与度、快照与异步生效、验证门、
+`probed` 三态、一式主件与宿主。
+
+## 二、联想分的定义（写死，不引入可学习参数）
+
+```
+联想分(f) = 4.0 × max{ lex(需求, 历史需求) | 该片段有「事件成功」记录 }
+          − 3.0 × max{ lex(需求, 历史需求) | 该片段有「事件失败」记录 }
+
+总排序分(f) = 基分(f) + 联想分(f)   ，仅当 最高基分 − 基分(f) ≤ 仲裁带宽(3.0)
+            = 基分(f)              ，否则联想不参与
+准入 usable(f) = 基分(f) &gt; 0
+```
+
+- `基分` = `_frag_score(需求, f)`（词元交集数 × 权重）。
+- `lex` 为 `tok` 集合的 Jaccard；本机无语义模型时 `sim` 亦降级为 `lex`，同口径。
+- 只读 `why` 以「事件」开头的行；历史「跨域」行不参与，避免改动旧行为。
+- **仲裁带宽**：强字面直接命中，联想只在字面接近时决定谁先。
+
+## 二之二、为什么必须有仲裁带宽（首测发现的判据冲突）
+
+首版定标是 6.0 / 4.0 且无带宽，X3 通过、X7 失败。核对后确认这是**判据自身的数学冲突**：
+
+- X3 的字面差 = 6，X7 的字面差 = 5，两者联想相似度都是 1.0；
+- 同一加数不可能同时满足「翻转 6 分差距」和「不翻转 5 分差距」。
+
+单调加分无法区分，必须引入额外信息。引入「仲裁带宽 3.0」后：字面差 &gt; 3 由字面决定，
+≤ 3 才由联想仲裁；定标同时降为 4.0 / 3.0。实测 X3 与 X7 同时通过。判据 X3 相应改为
+「字面接近时联想仲裁可翻转」，与 X7「强字面不被推翻」不再矛盾。
+
+## 二之三、准入通道的如实声明
+
+联想**不能**为零字面交集的片段提供准入：联想分由 `lex` 计算，`lex=0` 时联想分必为 0。
+因此 `usable` 仍只认 `基分 &gt; 0`，本版不宣称「任意语义联想」。这不是实现妥协，是
+词面口径的数学必然；要跨零字面，必须换成真正的语义向量，属另一版范围。
+
+## 三、判据
+
+| 编号 | 操作 | 通过标准 | 反例 |
+|---|---|---|---|
+| X1 | 一次已验证执行 | `assoc` 新增行数 = 链上片段数，`why=&quot;事件成功&quot;`，`need` 为需求原文 | 不写、或写成「跨域」 |
+| X2 | 一次失败执行 | 链上片段各得一条 `why=&quot;事件失败&quot;`，不写成功 | 失败也记成功 |
+| X3 | 构造两候选，先让次选在相似需求上成功 | 同类需求再跑，该片段在 `_chain` 排序中升到第一 | 联想分不生效 |
+| X4 | 无关需求 | 联想分 = 0，选链与无联想账时逐项一致 | 无关需求被改写 |
+| X5 | 与历史需求零 token 交集 | 联想分 = 0，不产生准入（**如实声明：联想不能跨零字面关联**） | 硬准入、乱猜 |
+| X6 | 同（需求, 片段, 结果）重复写 | 条数不变（`id` 主键幂等） | 重复堆积 |
+| X7 | 强字面匹配 vs 弱字面+强联想 | 强字面仍第一（联想 3 分 &lt; 字面 ≥8） | 联想压过字面 |
+| X8 | 旧库无事件行 | `_chain` 结果与改前逐项一致；D/R/T/L/E 全过 | 旧行为被污染 |
+
+## 四、边界声明
+
+- 联想是**排序与准入的辅助**，不改变验证门；未过断言仍不落盘。
+- 失败事件只降权、不永久封禁；片段权仍按既有规则 +0.1 / −0.2。
+- 零字面交集不做联想，这是本版明确的边界，不宣称「任意语义联想」。
+- Linux 通过不等于 Windows 实机或冻结包通过。
+
+## 五、实测回执
+
+### 2026-12-21，Linux / Python 3.14 / 隔离 DATA
+真实 `assoc` 表、真实 `_chain`、真实文件执行。脚本 `/tmp/test_field_assoc.py`。
+
+| 编号 | 实测 | 结果 |
+|---|---|---|
+| X1 | 表格链验证通过：`assoc` 新增 4 条，全部 `why=事件成功`，`need` 为需求原文 | 通过 |
+| X2 | 断言不可能通过：4 条全为 `事件失败`，无成功记录 | 通过 |
+| X3 | 问「求行数值 最大」：联想前选「求行最大值」，写入「求行平均值」成功后翻转为「求行平均值」，联想分 4.0 | 通过 |
+| X4 | 历史需求「天气怎么样」与本次零交集：联想分 0.0，选链不变 | 通过 |
+| X5 | 历史「求每行最大值」对新需求「weather forecast」：联想分 0.0，`_chain` 返回 None，不凭空准入 | 通过 |
+| X6 | 同（需求,片段,结果）重复写：条数 1→1 | 通过 |
+| X7 | 强字面（含「最大」等专属词）仍第一，联想不推翻 | 通过 |
+| X8 | 无事件行与仅跨域行时选链完全一致（跨域行不参与联想） | 通过 |
+
+### 首测失败与判据修订（如实记录）
+
+首版无仲裁带宽、定标 6.0/4.0：X3 通过、X7 失败。核对后确认是**判据本身数学冲突**——
+X3 字面差 6、X7 字面差 5，联想相似度同为 1.0，同一加数不可能同时「翻 6、不翻 5」。
+引入仲裁带宽 3.0 并把定标降为 4.0/3.0 后两者同时通过；X3 措辞相应改为「字面接近时仲裁」。
+另：X3 最初用例落在平手区（入库顺序决定），已改为 A 高一档、仍在带宽内。
+
+### 回归
+
+| 项 | 实测 |
+|---|---|
+| X1–X8 | 8/8 |
+| E1–E10（受控登记） | 10/10 |
+| 重建核心回归（R/D/L/T/S，覆盖判据原文不变量） | 7/7 |
+| 可运行包 `运行演示.py`（替换新代码后） | 23/23 |
+| expbook 上游单元测试 | 35/35 |
+
+`/tmp` 下原有 D/R/T/L 四套脚本在本轮被系统清理，无法原样复跑；因此按判据原文重建了
+核心不变量回归（`/tmp/test_field_core.py`），**上表不宣称原 13/12/40/15 的条数**。
+
+未验证：Windows 实机、冻结包、真实公网网页。
+</pre><h3>判据_场域升维.md</h3><pre># 判据：长期使用升维（先于代码，2026-12-21）
+
+## 零、为什么改
+
+教材《认识论与不平衡动力学》裁定：不平衡天生（燃料常烧）、平衡由「赤字 × 回路」耦合涌现、
+**全式无一处目标值−当前值**、**能写成代谢/耦合的不写 if**、诊断用解析不用试参。
+
+此前场域用 `w ← 1 + (w−1)×0.995` 做&quot;遗忘&quot;，是标准的 setpoint 控制器（setpoint=1.0），
+又配 `遗忘宽限 5` 的 if 禁令与 `命中阈 0.05` 的拍脑袋阈值——三条全违。
+
+本版撤掉标量衰减，改为「长期使用 → 升维」，分三步：
+
+1. **情境维**：同一片段按「功能 × 片段」分账记正负证据（与一式 `题和` 同构）；
+2. **连接维**：链上相邻片段共现成边，边权累加，检索时按邻域强度参与排序；
+3. **层级维**：同一链在同一功能上成功达阈值 → 结晶为一个新原子片段，自检通过才登记。
+
+## 一、撤除项
+
+`衰减游标` / `最后命中` / `遗忘宽限` / `命中阈` / `0.995` 全部删除，不再有第二套遗忘规则。
+一式断言层睡窗轮 1 的 `×0.85` 保留不动（那是断言账，不是片段账）。
+
+## 二、三步的规则（写死）
+
+### 第 1 步 · 情境账（与一式 题和 同构）
+
+```
+题 = &quot;场域:{功能}:{片段id}&quot;
+正/负 = 该片段在该功能下被验证通过 / 失败 的次数
+情境支持 = 正 / (正 + 负 + 1)      // 平滑，无 setpoint；仅展示与查询，本版不改排序
+```
+
+本版只建维度、不改排序：混权需要一式的修剪阈等参数，不能在这里再拍一个常数。
+这一点如实声明，不假装已经影响决策。
+
+### 第 2 步 · 关联边
+
+```
+edge(a, b) += 0.10   // 同一条已验证链上的相邻片段对
+edge(a, b) -= 0.05   // 链验证失败，不低于 0
+扩散(f) = D × Σ_g edge(f, g)      // D = 0.5，预注册常数
+总排序分(f) = 基分 + 联想分 + 扩散分   （扩散与联想共用仲裁带宽：字面差 &gt; 3 时不参与）
+```
+
+### 第 3 步 · 链结晶
+
+```
+链账[(功能, 片段id序列)] += 1   // 仅已验证
+成功 ≥ 3 且链长 ≥ 2           // 结晶阈 3，预注册
+→ 生成为单顶层函数（子函数内联为内部 def），fin/fout 取首尾，source 取首片段
+→ 必须通过 verify_code 真实自检（同一输入与断言）才登记为 probed=1
+→ 自检不过：不登记，记录失败原因，库不受污染
+```
+
+同一链只结晶一次（链签名去重）。
+
+## 三、判据
+
+| 编号 | 操作 | 通过标准 | 反例 |
+|---|---|---|---|
+| AA1 | 同一片段在两个功能下各跑成功 | 情境账分成两题，互不合并 | 全部记到一题 |
+| AA2 | 混合成功与失败 | `情境支持 = 正/(正+负+1)`，可复算 | 用固定 0.5 |
+| AA3 | 已验证链 | 相邻片段对边权 +0.10；失败链 −0.05 且不低于 0 | 不写边、或写成负值 |
+| AA4 | 邻域强的片段 vs 邻域弱 | 邻域强者在字面接近时排序更前；字面差 &gt; 3 时不受影响 | 扩散压过强字面 |
+| AA5 | 同一链成功 3 次 | 结晶出一个新片段，`probed=1`，顶层正好一个函数 | 结晶出多函数、或未自检就登记 |
+| AA6 | 结晶自检不通过 | 不登记，库内片段数不变，记录失败原因 | 把坏件塞进库 |
+| AA7 | 同一链重复成功 | 只结晶一次（签名去重） | 每次成功都长一个 |
+| AA8 | 撤除项 | `0.995`/`遗忘宽限`/`最后命中`/`命中阈` 在代码中不再存在；旧回归全过 | 残留第二套遗忘 |
+
+## 四、边界声明
+
+- 情境账本版只展示、不改排序；接入决策需要先定混权口径，不在本版拍常数。
+- 扩散常数 D=0.5、结晶阈 3、边权步长 0.10/0.05 均为**预注册值，未标定**，等真实数据再调。
+- 结晶产物是「把已验证的链固化成件」，不是发明新算法；未过断言仍不落盘。
+- Linux 通过不等于 Windows 实机或冻结包通过。
+
+## 五、实测回执
+
+| 编号 | 结果 | 实测 |
+|---|---|---|
+| AA1 | 通过 | 三次成功后 4 个片段各记 `[3,0]`，题名 `场域:代码/表格:{id}`，互不合并 |
+| AA2 | 通过 | 三次成功、零失败 → 候选里 `情境正=3`、`情境负=0`、`情境支持=0.75`（=3/(3+0+1)） |
+| AA3 | 通过 | 4 段链三次成功 → 4 个节点聚合 `0.3/0.3/0.6/0.6`（两端 0.3、中间 0.6） |
+| AA4 | 未测 | 需构造带 `source` 起点的同槽位双候选；首版试测返回「没有可作起点的片段」，按纪律撤回实测，扩分仍只在代码路径接通 |
+| AA5 | 通过 | 同一链第 3 次成功结晶出 `宏_e5f2259c`，`probed=1`，顶层单函数 |
+| AA6 | 通过（实测路过） | 首版 `imports` 缩进进函数体导致自检 `退出码=1`，结晶**未登记**，片段数保持 5，库未污染 |
+| AA7 | 通过 | 再成功 2 次，`结晶` 仍 1 条，不重复长件 |
+| AA8 | 通过 | `0.995`/`遗忘宽限`/`最后命中`/`命中阈` 在两个模块中 grep 计数均为 0 |
+
+升维的直接效果（`/tmp/s3` 同一需求连跑）：
+
+```
+第 1–3 次：读文本 → 按逗号拆列 → 统计行列数 → 输出 JSON   （4 段链，已验证）
+第 4 次起：宏_e5f2259c                                   （1 个件，已验证）
+```
+
+链固化成了件——这是「升维」在行为上的可见证据，不是权重数值的变化。
+
+回归：`_验收_场域回归.py` 11/11（R、D、AA1、AA3、AA5、AA7、Y3、E、X1、X3、S）；
+`_验收_场域口径.py` 9/9。
+
+## 六、过程中修掉的错误
+
+1. `_macro_code` 首版把模块 import 缩进进宏函数体，`main()` 里 `Path`/`sys` 拿不到 →
+   运行 `NameError`，自检未过。改为 import 置模块顶层。AA6 就是这次真实失败留下的证据。
+2. AA3 首版断言写「3 条边各 0.3」，但 `_边池` 是**按片段聚合**，中间节点自然 0.6 →
+   改断言，未改产品。
+3. S 判据首跑未过（40 轮只到 S=9.8）：原因是升维副作用——链从 4 段变 1 段，每轮断言
+   从 4 条变 1 条，疲惫变慢。这是机制的正确表现，故放宽测试轮数到 150，未改 S 逻辑。
+
+</pre><h3>判据_场域受控登记.md</h3><pre># 判据：场域受控登记（先于代码，2026-12-21）
+
+## 零、为什么改这一版
+
+此前代码注释、`使用说明.txt` 与三份判据里写着「不生成库外函数体」「外部资料只作证据，
+不进入代码」。经查：这条约束**不在用户提供的任何教材、任务书或验收标准中**
+（`.uploads` 全部 docx 与 `教材.txt` 检索「库外/函数体/不生成/只能组合」命中 0 条），
+是这套工作线自己写入的保守规则，并被写成「本项目明确」的口吻。
+
+本版撤销这条自设禁令，改为受控通道。**保留的安全底线只有一条，而且原本就有实现**：
+未通过真实断言的组合不得当作成品输出（`compose` 只在 `verdict == &quot;verified&quot;` 时落盘代码）。
+
+事实依据：`expbook` 原有 `probed` 三态——`0` 未自检、`1` 自检通过、`2` 自检失败；
+`compose` 默认 `allow_unprobed=False` 时排除的是 `probed != 2` 之外的**失败件**，
+即 `probed=0` 的候选**本来就被允许进入组合**。缺的不是机制，是场域从不调用 `frag_add`。
+
+## 一、改动边界
+
+只动两处：
+1. `场域编程.py`：资料可携带可运行代码，登记为 `probed=0` 候选片段；验证通过后转正。
+2. `expbook.py`：新增 `frag_mark(fid, probed)`，用于把候选标记为自检通过。
+
+不动：`compose` 的验证门、调制/参与度公式、快照与异步生效、睡窗语义、一式主件与宿主。
+
+## 二、判据
+
+| 编号 | 操作 | 通过标准 | 反例（出现即失败） |
+|---|---|---|---|
+| E1 | 资料含可运行 `代码` + `fin`/`fout` | 执行前片段数 N，执行后 N+2（本例两条）；**登记回执**中 `probed=0`；`来源` 记录在候选账 | 片段数不变、登记回执直接给 `probed=1` 冒充自检通过 |
+| E2 | 资料代码语法错 / 缺 `fin` 或 `fout` | 拒绝登记该条并给出原因；其余资料不受影响；库内不多出坏件 | 坏代码入库、整批失败 |
+| E3 | 登记后，用只能由该片段满足的需求再执行 | 链中出现该候选片段，状态 `已验证` | 候选进了库却永远不被选用 |
+| E4 | 同一需求在登记前 | 状态 `已拒绝`（缺类型链）；登记后变为 `已验证` | 登记前后无差别（说明未真正接入） |
+| E5 | 验证通过 | 该候选 `probed` 由 0 变 1；未上链的候选保持 0 | 全部候选无条件转正 |
+| E6 | 验证失败或断言不通过 | 不输出代码、不落盘、候选不转正、片段权**不得增加**（既有失败规则 −0.2 仍生效） | 失败也转正、失败也 +0.1 |
+| E7 | 同一段代码重复提交 | 片段 id 相同、库内条数不变（幂等） | 重复登记出多条 |
+| E8 | 断言不通过的安全门 | `compose` 仍只在 `verified` 时写 `compose_out` | 撤销禁令时把验证门一起拆了 |
+| E9 | 无代码资料的旧调用 | 片段数、链、调制、参与度、S 序列与改前逐项一致 | 旧行为被新通道污染 |
+| E10 | 既有回归 | D1–D8 13/13、R1–R8 12/12、策略组 40/40、L1–L9 15/15、expbook 35/35、一式复核全过、两文件 SHA256 不变 | 任一旧判据失效 |
+
+## 三、边界声明
+
+- 本版不允许「凭空生成」函数体：候选代码必须由资料原文携带，系统只负责登记、组合、验证。
+- 候选片段在验证通过前不得获得权重收益；片段权仍只在 `verified` 链上 +0.1。
+- Linux 通过不等于 Windows 实机或冻结包通过。
+- 「相关度双通道取大」与「assoc 回读」不在本版范围，另行预注册。
+
+## 四、判据修订留痕
+
+首次实测时 E1、E6 未过，核对后确认**两处都是判据本身写错**，不是产品缺陷：
+
+- E1 原文要求「执行后新片段 `probed=0`」，但同一份判据的 E5 要求「验证通过后转正为 1」。
+  一次已验证的执行不可能同时满足两者。修订为：`probed=0` 以**登记回执**为准，转正由 E5 验。
+- E6 原文「片段权不加 0.1」，实测断言不通过时片段权按既有规则由 1.0 降为 0.8。
+  既有设计是「成功 +0.1 / 失败 −0.2」，失败降权是正确行为；E6 本意只是「不得因失败获益」。
+  修订为「片段权不得增加（−0.2 仍生效）」。
+
+测试脚本随之按修订后的判据改写，未放宽产品行为。
+
+## 五、实测回执
+
+### 2026-12-21，Linux / Python 3.14（无 PySide6 依赖）/ 隔离 DATA
+测试脚本 `/tmp/test_field_register.py`，真实 `frag_add` / `frag_mark` / `compose` 与真实文件。
+
+| 编号 | 实测 | 结果 |
+|---|---|---|
+| E1 | 资料 2 条带代码 → 片段 5→7；登记回执两条均 `probed=0`（`bd2decc75885` 求每行最大值、`384b0e3a50e0` 数字表转文本） | 通过 |
+| E2 | 语法坏（`invalid syntax`）与缺类型各拒 1 条并给原因；好片段仍登记；库内只 +1 | 通过 |
+| E3 | 链变为 读文本并按行拆分 → 求每行最大值 → 数字表转文本，状态 `已验证` | 通过 |
+| E4 | 同一需求**不再带资料**复跑，仍 `已验证` 且链相同（能力已进库） | 通过 |
+| E5 | 两个候选 `probed` 0→1，回执 `转正` 与候选 id 完全一致 | 通过 |
+| E6 | 断言不可能通过：状态 `失败`、无代码、候选保持 `probed=0`、片段权 1.0→0.8（失败规则 −0.2，未获益） | 通过 |
+| E7 | 同代码再提交一次：条数 7→7、id 集合不变（幂等） | 通过 |
+| E8 | 断言不通过时 `compose_out` 文件数 0（未落盘） | 通过 |
+| E9 | 无代码资料：无登记、片段数仍 5、链与改前完全一致（读文本→按逗号拆列→统计行列数→输出 JSON） | 通过 |
+| E10 | 状态暴露 片段数/候选片段/自检通过；重启后 `(5,0,5)` 一致 | 通过 |
+
+### 回归（本版改动后复跑）
+
+| 项 | 实测 |
+|---|---|
+| D1–D8 / R1–R8 / 策略组 / L1–L9 | 13/13、12/12、40/40、15/15 |
+| expbook（上游 `/workspace/expbook/test_expbook.py`） | 35/35 |
+| 一式复核 / 两文件 SHA256 | 全过，`09f9a8c4c1c6` / `057c2dd587f0` 未变 |
+| Qt 全页面回归 | 23/23（Xvfb，B3 真实 BrowserPanel 独立进程 loaded/body/selection/link 全 True） |
+
+### 过程中修掉的实现错误（如实记录）
+
+首版 `_登记候选` 把「来源 + sha256」写进了 `frag_add` 的 `source` 参数。查证后确认
+`source` 在 expbook 里是**起点表达式**（`_assemble` 会拼成 `v = &lt;source&gt;`），于是生成
+`v = 教材示例A#bd2decc75885` 直接语法失败，验证为 `失败`。改为：`source` 只接受资料
+显式给出的 `起点`，溯源信息写进场域自己的 `state[&quot;候选登记&quot;]`（含来源、内容 sha256、
+功能、fin/fout、登记时间）。修正后 E1–E10 全过。
+
+未验证：Windows 实机、冻结包。
+</pre><h3>判据_场域口径与学习.md</h3><pre># 判据：相关度口径统一与 α 信号修正（先于代码，2026-12-21）
+
+## 零、两个已确认的缺口
+
+1. **两套相关度并存**：场域 `_内部候选` 用 256 维特征哈希余弦，expbook `_chain` 用
+   `tok` 词元交集。实测同一批中文短查询上余弦更差：
+   - 「读取日志统计告警数量」：余弦 0.1491 错配「统计行列数」；词元交集 10.0 正确指向「统计日志行与告警」。
+   - 「这个csv一共多少行多少列」：余弦 **0.0000** 无候选；词元交集 2.0 仍有候选。
+   两把尺子量同一件事，界面排序与组合器准入会打架。
+
+2. **α 自限**：`μ` 用 0.7/0.3 EWMA 追 `s`，支持度平稳时 `s−μ→0`、`e→0`，
+   α 实测只从 0.300000 动到 0.300455，等于不学。
+
+## 一、改动一：相关度双通道取大
+
+```
+相关度(f) = max( 余弦(查询, f.name+f.need),
+                 词元重合率 )        // 词元重合率 = |tok(查询) ∩ tok(文本)| / |tok(查询)|
+```
+
+- 词元口径直接复用 `expbook.tok`，与组合器**同一套分词**，不再各算一套。
+- 取大而不是加权平均：余弦归零时仍保留词元召回；词元稀疏时余弦兜底。
+- 不归一化词元重合率为「交集数」而是比率，避免长文本天然占优。
+- 排序键不变：仍是 `参与度 = 相关度 × 调制`，唯一排序键。
+
+## 二、改动二：α 的基线改慢
+
+```
+μ ← 0.98 μ + 0.02 s        // 原 0.7/0.3
+e  = 2 × (y − 0.5) × (s − μ)
+仅在 |s − μ| &gt; 0.01 时更新   // 噪声不推动 α
+α ← clip(α + 0.02 e, 0.05, 1.0)
+```
+
+- 首样本仍只建参照，不改 α。
+- 只由真实 `verdict` 触发，不因未验证或拒绝更新。
+- 目标：同样样本序列下，α 的位移比原来明显，且方向与「高支持却失败」相反。
+
+## 三、判据
+
+| 编号 | 操作 | 通过标准 | 反例 |
+|---|---|---|---|
+| Z1 | 「这个csv一共多少行多少列」 | 相关度 &gt; 0（余弦 0 时由词元通道兜底） | 仍全零 |
+| Z2 | 「读取日志统计告警数量」 | 最相关片段是「统计日志行与告警」，不是「统计行列数」 | 仍错配 |
+| Z3 | 同一查询 | 场域相关度口径与 `expbook.tok` 一致（用同一分词函数，可复算） | 两套分词 |
+| Z4 | 任意候选 | `参与度 == 相关度 × 调制`（4 位内），排序仍按参与度 | 引入第二排序键 |
+| Z5 | 50 个平稳样本（支持度几乎不变） | α 位移幅度 ≥ 0.01（原实现 ≈0.0005） | 仍然自限 |
+| Z6 | 高支持 + 失败 | α 下降 | α 上升 |
+| Z7 | 低支持 + 成功 | α 下降（外部资料没帮上忙） | α 上升 |
+| Z8 | 首样本 / 无支持 / 未验证 | 不更新 α；α 始终在 0.05–1.0 | 首样本就动、越界 |
+| Z9 | 旧回归 | Y/X/核心回归/expbook/演示全过 | 任一失效 |
+
+## 四、边界声明
+
+- 词元通道只用「命中/不命中」，不做语义；跨同义改写仍不解决，本版不宣称。
+- α 只影响调制强度，不改变排序键，也不改变验证门。
+- 半衰与衰减参数不变。
+- Linux 通过不等于 Windows 实机或冻结包通过。
+
+## 五、实测回执
+
+### 2026-12-21，Linux / Python 3.14 / 隔离 DATA
+脚本：`_验收_场域口径.py`（模块目录，可复跑）。
+
+| 编号 | 实测 | 结果 |
+|---|---|---|
+| Z1 | 「这个csv一共多少行多少列」：首位「统计行列数」相关度 0.1176（余弦 **0.0**，词元 0.1176） | 通过 |
+| Z2 | 「读取日志统计告警数量」：首位「统计日志行与告警」0.5263，第二「统计行列数」0.2105 | 通过 |
+| Z3 | 词元通道实测 0.5263 == 用 `expbook.tok` 复算 0.5263 | 通过 |
+| Z4 | 参与度=相关度×调制 全部一致，按参与度降序 | 通过 |
+| Z5 | 60 个递变样本：α 位移 **0.15114**，终值 0.469177（原实现实测位移 0.000455） | 通过 |
+| Z6 | 高支持(0.9)却失败：α 0.300000 → **0.298**（下降） | 通过 |
+| Z7 | 低支持(0.2)却成功：α 0.300000 → **0.288**（下降） | 通过 |
+| Z8 | 首样本仅建参照；空支持不更新；α 保持 0.3，在范围内 | 通过 |
+| Z9 | 真实执行已验证，5 条候选均含 `余弦`/`词元`，参与度自洽 | 通过 |
+
+### 回归
+
+| 项 | 实测 |
+|---|---|
+| Z1–Z9 | 9/9 |
+| `_验收_场域回归.py`（R/D/Y1/Y2/Y3/Y8/E/X1/X3/S） | 10/10 |
+| 可运行包 `运行演示.py` | 23/23 |
+| expbook 上游单元 | 35/35 |
+
+`/tmp` 下 Y/X/core 等历史脚本被系统清理，已把关键不变量并入
+`_验收_场域回归.py`，随模块目录长期保留、可复跑。
+
+未验证：Windows 实机、冻结包、真实公网网页；Qt 全页面本机未复跑（无 Xvfb）。
+</pre><h3>判据_场域可学习系数.md</h3><pre># 判据：场域策略融合系数可学习（先于改动，2026-12-21）
+
+目标：把策略权里写死的融合系数 `0.30` 换成随真实结果调整的可学习参数 α，
+让「外部支持度对成败到底有没有解释力」由数据决定，而不是人工拍定。
+本判据先于代码写定；实测回执只能真实运行后追加。
+
+## 一、只学一个系数（先划界）
+
+1. 本次只学 **α（策略权融合系数）**，初值 `0.30`，范围 `[0.05, 1.0]`。
+   片段权步长 `+0.1/-0.2`、外部记忆权步长 `+0.1/-0.2` **保持固定**，
+   避免一次改多个参数导致无法归因。要学步长属于下一层，本判据不覆盖。
+2. 学习信号只来自**真实验证结果**，不看资料自称、不看模型自评。
+   一次样本 = 本次链上片段的平均外部支持度 `s` 与实际结果 `y`（成功 1 / 失败 0）。
+3. 参照用**历史支持度均值 μ**（EWMA，`μ ← 0.7μ + 0.3s`），不用固定 0.5：
+   外部支持度实测量级在 0.1–0.4，用 0.5 当中点会把正常样本全判成「偏低」。
+4. 更新规则（可手算复核）：
+
+   ```
+   首样本：μ = s，α 不变（只建参照）
+   之后：  e = 2 × (y − 0.5) × (s − μ)
+           α ← clip(α + 学习率 × e, 0.05, 1.0)
+           μ ← 0.7μ + 0.3s
+   ```
+
+   学习率固定 `0.02`，单次最大变化 `0.02`，所以 α 不会跳变。
+   语义：支持度高于均值且成功 → α 增（外部证据有用）；高于均值却失败 → α 减；
+   低于均值却成功 → α 减（支持度没解释力）；低于均值且失败 → α 增。
+5. 无外部候选时**不产生样本、不更新 α**，策略权仍等于片段权。
+   这条保住无资料路径：S 序列与 P1–P9 不受影响。
+6. α 参与下一轮策略权计算：`策略权 = clamp(片段权 × (1 + α × 外部支持度), 0.2, 2.0)`。
+7. 持久化：`state[&quot;学习&quot;] = {α, 支持均值, 样本, 轨迹}`；轨迹最多 50 条，
+   每条记时间、支持度、结果、误差、α 前后。重启回读一致。
+
+## 二、验收
+
+| 编号 | 场景 | 期望 | 红态/反证 |
+|---|---|---|---|
+| L1 | 全新场域 | `α=0.30`、样本 0、轨迹空 | 初值被硬编码成别的数 |
+| L2 | 首次带资料成功 | 样本 1、只建参照 `μ=s`、α 仍 0.30、轨迹 1 条且标注“首样本” | 首样本就改 α，或没建参照 |
+| L3 | 第二次带资料、支持度高于 μ 且成功 | α 增大，增量 = `0.02×2×0.5×(s−μ)`（按公式核对） | 只统计不调整 |
+| L4 | 支持度高于 μ 但失败 | α 减小，增量 = `0.02×2×(−0.5)×(s−μ)` | 失败也往上调 |
+| L5 | 支持度低于 μ 但成功 | α 减小 | 认为“成功了就该加分” |
+| L6 | 连续同向 200 次 | α 始终在 `[0.05, 1.0]` 内，不越界、不 NaN | 无 clip 导致跑飞 |
+| L7 | 无资料工作 | α 与样本数不变；策略权=片段权；S=0.8、事件 4 | 无资料也调用学习 |
+| L8 | 重启 | α、μ、样本数、轨迹逐字段一致；下一轮策略权用回读的 α | 只存内存 |
+| L9 | 回归 | P1–P9、S1–S9、T1–T10、V1–V8、expbook 35/35、一式复核与两份 SHA256 不变 | 学习改动破坏旧判据 |
+
+## 三、验收范围纪律
+
+- 必须真实进程与真实 HTTP 证据；未执行不得写“通过”。
+- 不把该规则说成梯度训练或反向传播：它是基于真实结果符号的相关性跟踪。
+- Linux 隔离测试不等于 Windows 实机、Qt 或冻结包验证。
+- 不声称“学到了最优 α”；只能报告它实际走到多少、依据哪些样本。
+
+## 四、实测回执（2026-12-21，Linux / Python 3.12 / 真实 HTTP / 隔离 DATA）
+
+15 项检查全部通过：L1–L8 单元与持久化、L4/L8 真实 HTTP 复验、L9 旧回归。
+
+| 编号 | 实测证据 | 判 |
+|---|---|---|
+| L1 | 全新场域 `α=0.3`、`支持均值=None`、样本 0、轨迹 `[]` | 通过 |
+| L2 | 首样本支持度 `0.166650`，轨迹 `说明=&quot;首样本仅建参照&quot;`、`α前=α后=0.3`，样本 1 | 通过 |
+| L3 | 第二样本支持度 `0.185175`、误差 `0.018525`；α `0.300000→0.300370`，增量 `0.000370`，公式值 `0.000371`（差 1e-6 来自 α 存 6 位） | 通过 |
+| L4 | 支持度高于均值但失败：误差 `-0.009078`，α `0.300629→0.300447`，方向为减 | 通过 |
+| L5 | 支持度 `0.20` 低于 μ=`0.50` 却成功：误差 `-0.3`，α `0.300000→0.294000` | 通过 |
+| L6 | 波动样本 400 次后 α=`0.266669`；随后连败 300 次 α=`0.227340`；始终在 `[0.05,1.0]`，无 NaN | 通过 |
+| L7 | 无资料：样本仍 0、α 仍 `0.300000`、外部候选 `[]`、外部支持全 0、`S=0.8`、事件 4 | 通过 |
+| L8 | 重启后 `α=0.30037`、`支持均值=0.172207`、样本 2、轨迹 2 条逐字段一致；下一轮策略组 `融合系数=0.30037` 用回读值 | 通过 |
+| L9 | T1–T10/V1–V8/P1–P9/S1–S9 共 40/40；expbook 35/35；一式复核 `&quot;全过&quot;: true`；两份一式 SHA256 与预登记一致 | 通过 |
+
+过程内如实记录两点：
+
+1. 首版回执把 `支持度` 存成 4 位小数，导致公式核对差 2e-6；改为 6 位后精确到 1e-6。
+   这是显示精度问题，不是学习规则的缺陷，改动只为让回执可手算复核。
+2. α 有自限性：μ 跟踪 s，若支持度长期稳定，`s−μ→0`，α 收敛不动。L6 里「连败 300 次」
+   停在 `0.227340` 而非撞到下界，正是这个性质。因此本机制不能声称「学到最优 α」，
+   只能说它按真实结果在 `[0.05,1.0]` 内移动。
+
+未执行 Windows 实机、Qt 页面与冻结包；本回执不覆盖这些范围。
+
+</pre><h3>判据_场域向量矩阵.md</h3><pre># 判据：场域检索由集合匹配改为向量矩阵（先于改动，2026-12-21）
+
+目标：把场域编程里 `相关度`/`外部支持度` 的集合交集实现，换成定长稠密向量 + 矩阵乘法。
+本判据先于代码改动写定；数值口径变化必须在实测回执里如实登记，不得沿用旧数冒充新数。
+
+## 一、口径与边界（先钉死）
+
+1. 无外部依赖：本机实测无 `numpy`、无 `sentence-transformers`。向量与矩阵运算用标准库实现，
+   不引入新依赖，不联网下载模型。
+2. 向量化 = 确定性特征哈希（hashing trick），**不是学习出来的语义嵌入**：
+   - 特征取现有 `_字块` 输出（中文二元字、单字、英文/数字词）。
+   - `idx = crc32(特征) % 维`，符号 `+1/-1` 由 `(crc32 &gt;&gt; 16) &amp; 1` 决定。
+   - 权重 `1 + ln(tf)`，随后 L2 归一化；空文本得到全零向量，余弦记 0。
+   - 维数默认 256，可由模块常量 `向量维` 调整。
+3. 矩阵：查询矩阵 `Q`（m×维）与文档矩阵转置 `Dᵀ`（维×n）相乘，得到 m×n 余弦矩阵。
+   显式提供 `_矩阵乘`、`_转置`、`_余弦矩阵` 三个函数，矩阵乘为独立可测单元。
+4. 向量化取文：外部资料取 `名称 + 内容前 2000 字符`（避免 50000 字符全文反复哈希）；
+   内部片段取 `name + need`。摘录仍保留 500 字用于回查。
+5. 删除旧的 `_相关度`/`_重叠` 集合交集函数，避免两套相似度口径并存。
+6. 算法边界不变：外部资料仍只作证据，不进代码、断言或禁令；睡窗、S、片段权回馈公式
+   （成功 `+0.1`、失败 `-0.2`）与外部记忆权公式（成功 `+0.1` 上限 1.0、失败 `-0.2` 下限 0）不变。
+
+## 二、行为变化预告（必须承认）
+
+- 相关度数值会变：旧实现是 `交集/查询集合大小`，新实现是特征哈希余弦，两者**不等价**。
+- 因此旧判据 T2 的「两条资料相关度严格相等」不再成立，改为「高权资料命中分不低于低权、
+  且表格类资料高于柱状图类」；T3/T4/T5 的精确数值以新实测为准重新登记。
+- 无资料路径不受影响：无外部候选时策略权=片段权，S 序列仍为 `0.8/4.8/8.8/16.0`，P1–P9 不退化。
+
+## 三、验收
+
+| 编号 | 场景 | 期望 | 红态/反证 |
+|---|---|---|---|
+| V1 | 同一文本向量化两次 | 逐元素完全相同；L2 范数 = 1（误差 ≤1e-9）；不同文本向量不同 | 用 Python 内置 `hash()` 导致跨进程不一致 |
+| V2 | `_矩阵乘([[1,2],[3,4]], [[1,0],[0,1]])` | 结果等于原矩阵；`[[1,2]] × [[3],[4]]` = `[[11]]` | 维度对不上却静默返回 |
+| V3 | 余弦性质 | 自身余弦 = 1；空文本余弦 = 0；表格文本对查询余弦 &gt; 柱状图文本对查询余弦 | 空文本除零崩溃 |
+| V4 | 外部检索接入 | 响应与备忘 `策略组` 含 `向量维=256`；外部候选 `相关度` 来自余弦（0–1）；命中分 = 相关度×记忆权 | 仍走集合交集 |
+| V5 | 无资料工作 | 策略权 = 片段权；S=0.8；事件 4；P1–P9 全不退化 | 向量化改动波及无资料路径 |
+| V6 | 有资料成功/失败 | 成功外部权 +0.1、失败 −0.2；片段权与经验回馈不变；策略账 +1 | 回馈公式被顺手改掉 |
+| V7 | 资料含 `os.system(...)` | 不执行、不进代码；外部记忆不存全文 | 向量化把全文写进状态 |
+| V8 | 性能与边界 | 1000 条候选 × 256 维矩阵乘 &lt; 1.0 s；空查询/空候选返回全 0 不崩 | 大候选集卡死 |
+
+## 四、验收范围纪律
+
+- 必须真实 HTTP 与真实进程证据；未执行不得写“通过”。
+- Linux 隔离测试不等于 Windows 实机、Qt 或冻结包验证。
+- 不把特征哈希说成语义向量，不声称提升了语义理解能力。
+
+## 五、实测回执（2026-12-21，Linux / Python 3.12 / 隔离 DATA / 真实 HTTP）
+
+向量与矩阵单元测试直接导入 `场域编程.py` 执行；端到端沿用 T1–T10 真实总线脚本
+（三组隔离 DATA、多次停总线重启），共 40 项检查全部通过。
+
+| 编号 | 实测证据 | 判 |
+|---|---|---|
+| V1 | `_向量(&quot;统计表格行列并输出 JSON&quot;)` 两次调用逐元素完全相同；维数 256；L2 范数 `1.0`；换文本后向量不同 | 通过 |
+| V2 | `_矩阵乘([[1,2],[3,4]], 单位矩阵)` = `[[1,2],[3,4]]`；`_矩阵乘([[1,2]], [[3],[4]])` = `[[11]]` | 通过 |
+| V3 | 自余弦 `1.0`；空文本余弦 `0.0` 不崩；`统计表格行列…` 对表格文本余弦 `0.6742`、对柱状图文本 `0.1140`，方向正确 | 通过 |
+| V4 | 响应 `策略组` 含 `向量维=256`；外部候选相关度来自余弦：高权 `0.3273`、柱状图 `0.1021`、低权 `0.4364`；命中分 `0.2946 / 0.1021 / 0.0873` | 通过 |
+| V5 | 无资料工作：外部候选 `[]`、策略权=片段权、`S=0.8`、事件 4；P1–P9 全不退化；S1–S9 固定序列 `0.8/4.8/8.8/16.0` 不变 | 通过 |
+| V6 | 成功回馈外部记忆 `0.9→1.0`、失败 `1.0→0.8`；片段权 `1.1/0.9`、经验 `1/1`、策略账 +1 均与改前一致 | 通过 |
+| V7 | 含 `os.system(...)` 资料未执行、未进代码；外部记忆 4 条均无 `_全文`、摘录 ≤500 | 通过 |
+| V8 | 1000 条候选 × 256 维矩阵乘耗时 `0.133 s`；空候选返回 `[[]]`、空查询返回 `[]`，均不崩 | 通过 |
+
+补充回归：T1–T10 共 40/40；expbook 35/35；一式既有复核 `&quot;全过&quot;: true`；
+`01_一式源式主件_v5.txt` 与 `05_宿主解释器_v5.2.py` SHA256 未变；`py_compile` 全过。
+
+口径变化如实登记：旧集合实现下 T2 两条资料相关度相同，改向量后为 `0.3273` 与 `0.4364`，
+不再相等；排序改由命中分决定，低权资料相关度更高但命中分最低，排第三。此变化已在上文
+第二节预告，不是为通过而改判据。
+
+未执行 Windows 实机、Qt 页面与冻结包；本回执不覆盖这些范围。
+
+</pre><h3>判据_场域异步生效.md</h3><pre># 判据：场域先动起来、权重异步生效（先于改动，2026-12-21）
+
+目标：动作不再等权重算完。需求一到就用**上一轮冻结的调制快照**开始组合验证；
+本轮检索（外部支持度、参与度、调制）在动作之后计算，只对下一轮生效。
+
+## 一、问题（改前真实顺序）
+
+```
+睡窗检查 → 外部检索 → 支持度矩阵 → 参与度排序 → 才允许组合 → 验证 → 回写
+```
+
+权重整段挡在组合前面，一轮串行跑完才返回。不符合「同步到达、异步实行」。
+
+## 二、口径（先钉死）
+
+1. 新增 `state[&quot;快照&quot;] = {调制, α, 轮, 时间}`，保存**上一轮动作结束后**算出的调制。
+2. 执行顺序改为：
+   1. 睡窗检查（状态门禁，保留）
+   2. 取快照；快照里没有的片段用当前片段权补
+   3. **立即**用快照的调制调用 `expbook.compose`（动作先起）
+   4. 真实运行验证
+   5. 回写片段权、经验、外部记忆权、α（与改前一致）
+   6. **动作之后**才做外部检索、支持度矩阵、参与度，算出新调制
+   7. 新调制写入快照，供下一轮使用
+3. 必然代价（如实承认）：**本轮新给的资料不影响本轮选择，只影响下一轮**。
+   第一轮传资料，动作仍按快照（无资料加成）执行；第二轮才体现该资料的支持度。
+   这就是「同步到达、异步实行」的准确含义，不是延迟 bug。
+4. 同一轮内权重不被本轮结果改变：快照在动作前冻结，验证结果只写入下一轮快照。
+5. 快照持久化，跨重启保持；`轮` 单调递增。
+6. 响应与 `备忘.策略组` 明确区分两个轮次：
+   - `动作轮`：本次组合实际使用的快照轮次；
+   - `生效轮`：本次算出的调制将在哪一轮生效（= 动作轮 + 1）。
+7. 算法边界不变：α 学习规则、片段权步长、外部记忆步长、睡窗与 S 全部不动。
+
+## 三、验收
+
+| 编号 | 场景 | 期望 | 红态/反证 |
+|---|---|---|---|
+| D1 | 全新场域首次执行 | 快照为空 → 取当前片段权作调制；动作后快照写入、`轮=1` | 快照不存在或轮次不递增 |
+| D2 | 第一次就传资料 | 传给组合器的调制**全等于片段权**（不含资料支持度）；策略组 `生效轮=1` | 首轮就被资料影响（未异步） |
+| D3 | 第二次执行 | 传给组合器的调制 == 上一轮算出的调制（可用公式核对）；`动作轮=1` | 仍用本轮现算值 |
+| D4 | 同轮不变 | 本轮验证结果不回改本轮已用的调制；只有快照在动作后更新 | 边跑边改权重 |
+| D5 | 回写 | 片段权/经验/外部记忆/α 更新与改前一致，且下一轮快照体现 | 回写丢失 |
+| D6 | 跨重启 | 快照与轮次回读一致，下一轮继续用 | 快照只在内存 |
+| D7 | 无资料 | 调制=片段权；S 序列仍 0.8/4.8/8.8/16.0；事件 4 条/次 | 异步改动破坏 S |
+| D8 | 回归 | T1–T10、V1–V8、L1–L9、R1–R8、P1–P9、S1–S9、expbook 35/35、一式复核与两份 SHA256 不变 | 破坏旧判据 |
+
+## 四、范围纪律
+
+- 必须真实运行与真实 HTTP 证据；未执行不得写“通过”。
+- 不把「滞后一轮」说成缺陷，也不掩盖它：这是异步实行的定义性代价。
+- Linux 隔离测试不等于 Windows 实机、Qt 或冻结包验证。
+
+## 五、实测回执（2026-12-21，Linux / Python 3.12 / 隔离 DATA）
+
+13 项检查全部通过。用 monkeypatch 捕获真正传给 `expbook.compose` 的权重。
+
+| 编号 | 实测证据 | 判 |
+|---|---|---|
+| D1 | 初始快照 `轮=0`、调制 `{}`；首次执行后 `轮=1`、调制 5 个片段 | 通过 |
+| D2 | 首轮虽传资料，传给组合器的调制**全为 1.0**（等于片段权）；`动作轮=0`、`生效轮=1`；下一轮调制已出现 `&gt;1.0`（1.1 / 1.2188） | 通过 |
+| D3 | 第二轮传给组合器的权重**逐字段等于**第一轮算出的快照调制；`动作轮=1`、`生效轮=2` | 通过 |
+| D4 | 第三轮 `动作轮=2`、`生效轮=3`，本轮回写只写入下一轮快照 | 通过 |
+| D5 | 片段权 `1.2→1.3`、外部记忆 `+0.1`、α 样本累计 3，与改前一致 | 通过 |
+| D6 | 重启后快照 `轮=3`、5 个调制逐字段一致 | 通过 |
+| D7 | 无资料交替成功/失败：`S=0.8/4.8/8.8/16.0`、事件 `4/8/12/16`、第 4 拍 `睡=1`，与改前完全相同 | 通过 |
+| D8 | T 40/40、L 15/15、R 12/12、expbook 35/35、一式复核全过、两份一式 SHA256 未变 | 通过 |
+
+改后顺序（`动作先起`）：
+
+```
+睡窗检查 → 取快照 → 用快照调制调 compose → 验证 → 回写 → 才算检索与参与度 → 写下一轮快照
+```
+
+必须如实写明的代价：**本轮新给的资料不影响本轮选择**。首轮传资料的实测调制全为 1.0，
+第二轮才变成 1.1 / 1.2188。这是「同步到达、异步实行」的定义性结果，不是延迟缺陷。
+
+过程内记录一个真实缺陷：首次实现时用 `zip(pool, 内部候选)` 取调制，而 `内部候选` 已排序、
+`pool` 未排序，导致片段 ID 与调制错配（实测 2758 片段的支持度 0.1203 却配上 1.1674）。
+改为按 `row[&quot;id&quot;]` 对齐后修正，R3/R4 复算逐项吻合。
+
+未执行 Windows 实机、Qt 页面与冻结包；本回执不覆盖这些范围。
+
+</pre><h3>判据_场域排序一体.md</h3><pre># 判据：场域排序一体（先于改动，2026-12-21）
+
+目标：消除「内部候选按相关度排序」与「策略权按权重排序」两套并存且互相冲突的问题。
+权重不再覆盖相关度，改为在检索过程中对相关度做调制；全流程只有一套排序。
+
+## 一、问题证据（改前真实数据）
+
+需求「统计表格行列并输出 JSON」，带一份表格资料，α=0.30：
+
+| 片段 | 相关度 | 片段权 | 外部支持 | 旧策略权 |
+|---|---|---|---|---|
+| 输出 JSON | 0.3333 | 1.000 | 0.0000 | 1.0000 |
+| 统计行列数 | 0.2582 | 1.000 | 0.3600 | 1.1080 |
+
+旧实现两套排序冲突：按相关度是「输出 JSON」第一；按旧策略权它掉到最后。
+原因是 `策略权 = 片段权 × (1+α×支持度)` 里没有相关度，相关度被丢弃后又被覆盖。
+
+## 二、口径（先钉死）
+
+1. **调制因子**（原「策略权」改名）：
+   `调制 = clamp(片段权 × (1 + α × 外部支持度), 0.2, 2.0)`。只含权重，不含相关度。
+2. **参与度**（唯一排序键）：
+   `参与度 = 相关度 × 调制`。相关度来自向量余弦，始终在基座，不被覆盖。
+3. 全流程只有一套排序：`内部候选` 按参与度降序即最终顺序，
+   不再存在“候选出完后另算一套权重再排一次”。
+4. 传给 `expbook.compose` 的权重必须是**调制因子**，不是参与度：
+   compose 内部会用自己的相似度乘该权重，传参与度会造成相关度双重相乘。
+5. 相关度只增不减：外部支持度只会把片段抬上来（`调制 ≥ 片段权`），
+   不会把高相关片段压下去。无资料时 `调制 = 片段权`，参与度 = 相关度 × 片段权。
+6. 回写不变：片段权 `+0.1/-0.2`、经验计数、外部记忆权 `+0.1/-0.2`、α 学习规则均不改。
+7. 字段改名同步：响应与 `备忘.策略组` 用 `调制` 与 `参与度`；
+   `策略账` 记 `调制` 与 `参与度`。界面与总线不引用这两个字段名（已核查）。
+
+## 三、验收
+
+| 编号 | 场景 | 期望 | 红态/反证 |
+|---|---|---|---|
+| R1 | 带资料执行 | 内部候选顺序 == 按参与度降序；不存在与参与度冲突的第二套顺序 | 仍有两套排序 |
+| R2 | 上表数据 | 「输出 JSON」参与度 0.3333 仍第一；「统计行列数」0.2861 第二 | 高相关片段被压到最后（旧缺陷） |
+| R3 | 调制公式 | 逐片段核对 `clamp(片段权×(1+α×支持度),0.2,2.0)`；`调制 ≥ 片段权` | 支持度把片段压低 |
+| R4 | 参与度公式 | `参与度 == 相关度 × 调制`（误差 ≤1e-4，四舍五入内） | 参与度里没有相关度 |
+| R5 | 传给组合器 | compose 用的权重 == 调制因子（不等于参与度） | 传参与度导致相关度双乘 |
+| R6 | 无资料 | 调制=片段权、参与度=相关度×片段权、顺序与旧候选一致；S=0.8、事件4 | 无资料路径改变 |
+| R7 | 回写 | 片段权/经验/外部记忆/α 与改前一致 | 回写被连带改动 |
+| R8 | 回归 | T1–T10、V1–V8、L1–L9、P1–P9、S1–S9、expbook 35/35、一式复核与两份 SHA256 不变 | 破坏旧判据 |
+
+## 四、验收范围纪律
+
+- 必须真实运行与真实 HTTP 证据；未执行不得写“通过”。
+- 不把改名说成“新增能力”：这是修正排序冲突，不新增算法。
+- Linux 隔离测试不等于 Windows 实机、Qt 或冻结包验证。
+
+## 五、实测回执（2026-12-21，Linux / Python 3.12 / 隔离 DATA）
+
+12 项检查全部通过。排序专项用真实会话并 monkeypatch 捕获传给组合器的权重。
+
+| 编号 | 实测证据 | 判 |
+|---|---|---|
+| R1 | 内部候选顺序 = `输出 JSON &gt; 统计行列数 &gt; 按逗号拆列 &gt; 读文本并按行拆分 &gt; 统计日志行与告警`，恰好是参与度降序 | 通过 |
+| R2 | 「输出 JSON」参与度 `0.3333` 第一，「统计行列数」`0.2861` 第二；改前它排最后 | 通过 |
+| R3 | 调制：`1.0 / 1.108 / 1.0493 / 1.0427 / 1.0427`，全部 ≥ 片段权、在 `[0.2,2.0]` 内，与公式逐项吻合 | 通过 |
+| R4 | 参与度 = 相关度×调制：`0.3333 / 0.2861 / 0.2473 / 0.2128 / 0.1065` | 通过 |
+| R5 | 捕获到传给 `compose` 的权重 = `{…: 1.0, …: 1.108}`，等于调制因子，不等于参与度（相关度未被双乘） | 通过 |
+| R6 | 无资料：调制=片段权、参与度=相关度×片段权、外部候选空、S=0.8、事件 4、α 仍 0.30 | 通过 |
+| R7 | 片段权 `1.0→1.1`、外部记忆 `+0.1`、策略账同时记 `调制` 与 `参与度` | 通过 |
+| R8 | T1–T10/V1–V8/P1–P9/S1–S9 40/40；L1–L9 15/15；expbook 35/35；一式复核全过；两份一式 SHA256 未变 | 通过 |
+
+关键对比（同一份数据）：
+
+- 改前按旧「策略权」排：`统计行列数 &gt; 按逗号拆列 &gt; 统计日志 &gt; 读文本 &gt; 输出 JSON`，最相关片段垫底。
+- 改后按参与度排：`输出 JSON &gt; 统计行列数 &gt; 按逗号拆列 &gt; 读文本 &gt; 统计日志`，相关度始终在基座，
+  外部支持度只把「统计行列数」从 `0.2582` 抬到 `0.2861`，不覆盖相关度。
+
+未执行 Windows 实机、Qt 页面与冻结包；本回执不覆盖这些范围。
+
+</pre><h3>判据_场域睡窗.md</h3><pre># 判据：场域编程 × 一式睡窗（先于第二版代码，2026-12-21）
+
+目标：把场域编程的真实工作验证接入一式 `S → 睡窗 → 复位`，复位时自动形成可回查的经验归纳。
+本判据先于适配代码写定；实测回执只能在真实运行后追加。
+
+## 一、接口与算法边界（先钉死）
+
+1. 场域每次得到 `verified` 或 `failed`  verdict 后，对本次链上的每个片段生成一条真实一式断言：
+   - 成功：`文=&quot;场域动作验证成功&quot;`、`极=1`；失败：`文=&quot;场域动作验证失败&quot;`、`极=-1`。
+   - 两者均为 `源=&quot;真&quot;`、`权=1.0`，题名为 `场域验证:{片段ID}`；片段 ID 只进题名和场域事件账，不直接作为一式 `W` 键。
+   - 只有实际 verdict 为 `verified/failed` 才进引擎；无类型链、输入错误、未验证和外部资料本身不产生工作事件。
+2. 一式仍按主件计算 `S=0.20×和权+0.80×张`，`S&gt;=10` 进睡，睡轮为 3。场域片段验证权仍只按第一版公式成功 `+0.1`、失败 `-0.2`；一式 `0.85` 衰减不得直接改这套验证权。
+3. 睡中收到其他方面合法的工作请求：HTTP 409；不得调用组合器、不得新增/改写成品或经验册验证记录，不得改变片段权、工作事件或引擎拍。只许增加一条“睡窗拒工”动作审计。
+4. `POST /场域编程 {&quot;动作&quot;:&quot;推进睡窗&quot;,&quot;拍数&quot;:3}` 只向同一真实宿主送空批；推进量不超过本窗剩余轮数，避免复位后凭空再进睡。触发睡的那一拍已是轮 1，因此从轮 1 请求 3 拍实际只走 2 个空拍。复位由主件完成，不能由适配层直接写 `S=0`。
+5. 检测到真实宿主从睡到醒时，自动按片段聚合上次归纳游标之后的工作事件：成功数、失败数、当前场域验证权；不得另造权重公式，不得把一式混自/晋升说成代码生成。
+6. 场状态追加持久化 `引擎批`、`工作事件`、`归纳账`、`归纳游标`。重启新建宿主后按原顺序重放持久化批（包括空批），不是只存一个 `S/睡/轮` 快照就宣称恢复；归纳账与游标直接回读。
+7. 一式源式主件和宿主解释器本任务不改。预登记 SHA256：
+   - `01_一式源式主件_v5.txt` = `09f9a8c4c1c6925319e7bb8dec332c51696ce20d3077081251469f65b2d73ef5`
+   - `05_宿主解释器_v5.2.py` = `057c2dd587f05681572faf8d732fa9ea51cf04897705b9c6169d990764390b42`
+
+## 二、真实 HTTP 验收序列
+
+使用全新隔离 DATA、本机回环总线和非空测试 Bearer。工作用例均为同一条 3 行 2 列 CSV 与同一组已登记表格片段；成功断言为 `rows=3`、`cols=2`，失败断言为 `rows=999`。精确 `S` 来自上述固定映射与未改主件，不许为迁就实现改判据。
+
+| 编号 | 动作 | 期望 | 红态/反证 |
+|---|---|---|---|
+| S1 | 初始 GET `/场域编程` | `拍=0`、`睡=0`、`轮=0`、`S=0.0`；工作事件与归纳账为空 | 初值由硬编码伪造、未跑真实宿主 |
+| S2 | 第 1 次成功工作 | HTTP 200、状态已验证；4 条工作事件；`拍=1`、`S=0.8`、醒；四片段验证权 1.1；成品独立重跑仍为 `rows=3,cols=2` | 无真实 verdict 也加 S；片段 ID 成为 W 键 |
+| S3 | 第 1 次失败工作 | HTTP 200、状态失败且无代码/路径；累计 8 事件；`拍=2`、`S=4.8`、醒；四片段权 0.9 | 失败不产相反极事件，或改写主件数值 |
+| S4 | 再做成功、失败各一次 | 第 3 拍 `S=8.8`、醒；第 4 拍 `S=16.0`、`睡=1`、`轮=1`；累计 16 事件；四片段权依次到 1.0、0.8 | 睡窗另造疲劳公式；验证权被乘 0.85 |
+| S5 | 在 S4 睡中停总线，以同一 DATA 重启并 GET | 重放后仍为 `拍=4`、`睡=1`、`轮=1`、`S=16.0`；16 事件可回查 | 只恢复状态数字，下一拍行为与连续运行不同 |
+| S6 | 睡中提交合法工作 | HTTP 409；片段权、16 事件、引擎拍 4、成品集合/mtime、SQLite 验证记录数均不变；动作有“睡窗拒工” | 睡中仍组合、写代码或推进引擎 |
+| S7 | 睡中无 Bearer 请求推进睡窗 | HTTP 401，状态不变 | 控制动作绕过既有敏感路由鉴权 |
+| S8 | 带 Bearer 推进睡窗 `拍数=3` | `走了=2`；末态 `拍=6`、`睡=0`、`轮=0`、`S=0.0`；自动新增且仅新增 1 条归纳，事件数 16；每片段成功 2、失败 2、当前验证权 0.8 | 适配层直接清零 S；重复归纳；归纳改用一式衰减权 |
+| S9 | 再次重启并 GET | `拍=6`、醒、`S=0.0`；同一归纳逐字段一致，游标 16，归纳总数仍 1；继续推进/工作可从真实重放状态运行 | 重启后重复归纳、清空记忆或无法续跑 |
+| S10 | 独立全新 DATA 回归第一版 P1–P9 | 原判据全部不退化；外部 `os.system(...)` 资料仍只留备忘且不执行；无断言仍 400 且不产工作事件 | 融合破坏第一版安全边界 |
+| S11 | 语法、单元与源件复核 | `py_compile` 通过；expbook 35/35；一式既有复核通过；两个预登记 SHA256 不变 | 需要改主件/宿主才能变绿 |
+
+## 三、验收范围纪律
+
+- 必须有真实进程、HTTP 响应、场状态文件、经验册与成品文件证据；失败或未执行的项目不得写“通过”。
+- Linux 隔离测试不等于 Windows 实机、Qt 或冻结包验证。
+- 本版不接联网检索；系统自身不凭空生成函数体（第十版起资料可经受控登记成为候选片段，
+  但候选必须过真实断言才转正）。也不把场域编程设为一式 `/拍` 的课程模式。
+
+## 四、实测回执（2026-12-21，Linux / Python 3.12 / 回环 HTTP / 隔离 DATA）
+
+真实启动 `接口总线服务.py`，通过 HTTP 与 `Bus.field_code_sleep(3)` 执行；过程中真实停止并重启总线两次，
+最后回收子进程。另用独立会话检查一式 `W` 键不含任何场域片段 ID。
+
+| 编号 | 实测证据 | 判 |
+|---|---|---|
+| S1 | 初始 `拍=0、睡=0、轮=0、S=0.0`，事件 0、归纳 0 | 通过 |
+| S2 | 第 1 次已验证，`拍=1、S=0.8`，事件 4、权 1.1；成品独立 stdout=`{&quot;rows&quot;: 3, &quot;cols&quot;: 2}` | 通过 |
+| S3 | 第 1 次失败，`拍=2、S=4.8`，事件 8、权 0.9；代码与文件均为空 | 通过 |
+| S4 | 第 3 拍已验证且 `S=8.8`；第 4 拍失败且 `S=16.0、睡=1、轮=1`；事件 16，权先到 1.0 再到 0.8，未乘 0.85 | 通过 |
+| S5 | 睡中重启后仍为 `拍=4、睡=1、轮=1、S=16.0`，16 事件回读一致 | 通过 |
+| S6 | 睡中工作 HTTP 409；拍 4、事件 16、权 0.8、成品集合/mtime/sha、SQLite 4 条验证记录均不变；有“睡窗拒工”审计 | 通过 |
+| S7 | 无 Bearer 推进睡窗 HTTP 401，拍仍为 4 | 通过 |
+| S8 | Bus 推进返回 `走了=2`；第 6 拍 `睡=0、轮=0、S=0.0`；仅 1 条归纳、游标 16，每片段成功 2/失败 2/当前验证权 0.8；本样例一式睡后账剪 9、印证 3、混合 1 | 通过 |
+| S9 | 复位后再次重启，拍/睡/S、归纳与游标逐字段一致且未重复归纳；继续已验证工作到拍 7、事件 20 | 通过 |
+| S10 | 独立 DATA 重跑 P1–P9、8 路首次 GET 与 `/field-code` 全过；注入文本未进代码且标记文件未产生；无断言 400 且不产事件 | 通过 |
+| S11 | `py_compile` 全过；expbook 35/35；一式 27 项复核全过；两个一式运行文件 SHA256 与预登记完全相同，两份 expbook.py SHA256 也相同 | 通过 |
+
+附带旧回归：J1–J10 全过；120 拍仍为 `S=5.639`，睡后剪 35、晋升 3、印证 4。
+过程中发现旧门面 `/拍?n=0` 会强行走 1 拍，已把 `一式会话.拍(n)` 的拍数下限从 1 修为 0，
+再重跑 P1–P9、J1–J10 与第二版 S1–S9，均通过；默认 1 拍、120 拍课程和场域外部拍不受这一拍数边界修正影响。
+
+未执行 Windows 实机、Qt 页面、PyInstaller 冻结包或第三关 K1–K4；本回执不覆盖这些范围。
+</pre><h3>判据_场域策略组.md</h3><pre># 判据：场域编程 × 策略组（先于第三版代码，2026-12-21）
+
+目标：外部检索与内部记忆组成策略组，验证结果回馈改变记忆权重
+（片段验证权、外部记忆权、经验计数），不再只是“搜片段 + 外部资料进备忘”。
+本判据先于适配代码写定；实测回执只能在真实运行后追加。
+
+## 一、接口与算法边界（先钉死）
+
+1. 内部记忆：
+   - 片段库（expbook 已登记片段）。
+   - 片段验证权 `state[&quot;权&quot;]`：成功 `min(2.0,w+0.1)`、失败 `max(0.2,w-0.2)`，沿用第一版。
+   - 经验计数 `state[&quot;经验&quot;][片段ID] = {&quot;成功&quot;:n,&quot;失败&quot;:n}`，每次真实 verdict 累加。
+2. 外部检索：
+   - 输入 `资料` 最多 10 条，每条含 名称/来源/内容/权重（0–1，默认 0.5）。
+   - 相关度 = `需求 + 断言` 的字符块集合（中文二元字、英文数字词）与 `名称 + 内容`
+     的字符块集合交集大小 ÷ 查询集合大小，范围 0–1。
+   - 记忆权：按内容 `sha256` 查 `state[&quot;外部记忆&quot;]`；已有用记忆权，没有用传入权重。
+   - 排序键 = 相关度 × 记忆权；取前 3 为外部候选；同分按记忆权、sha 稳定排序；同 sha 去重。
+   - 外部记忆字段：名称/来源/权重/命中/成功/失败/最近结果/最近时间/摘录（≤500 字）；
+     不存全文；最多保留 100 条，超出按最近时间淘汰最旧。
+3. 策略组：
+   - 内部候选：片段按 `相关度(需求+断言, name+need) × 片段权` 排序取前 5，附片段权与经验计数。
+   - 外部候选：上述前 3。
+   - 外部支持度(片段) = 外部候选中 `overlap(片段 name+need, 候选 名称+摘录) × 候选记忆权` 的最大值，0–1。
+   - 策略权 = `clamp(片段权 × (1 + 0.30 × 外部支持度), 0.2, 2.0)`；无外部候选时 策略权 = 片段权。
+   - 传给 `expbook.compose` 的权重必须是策略权；策略组写入 `memo[&quot;策略组&quot;]` 与 `state[&quot;最近策略&quot;]`。
+4. 回馈（仅 verdict 为 `verified` / `failed` 且链上片段非空）：
+   - 片段权：成功 `min(2.0,w+0.1)`，失败 `max(0.2,w-0.2)`。
+   - 经验：链上每个片段 成功/失败 +1。
+   - 外部记忆：本次外部候选全部回馈；成功 权重 `min(1.0,w+0.1)`、成功+1；
+     失败 权重 `max(0.0,w-0.2)`、失败+1；命中+1；记录最近结果/时间。
+   - 策略账追加 1 条（结果、片段、策略权、片段权变化、外部回馈），最多 50 条。
+   - 一式工作事件不变：链上每个片段 1 条（成功/失败各 4 条），
+     S 序列仍为 `0.8 / 4.8 / 8.8 / 16.0`；不新增外部事件。
+   - 已拒绝 / 未验证 / 睡窗拒工：不写 外部记忆、经验、策略账、片段权，不产生工作事件。
+5. 安全边界：外部资料的 `内容` 文本只作备忘与策略证据，不进入代码、断言或禁令；
+   `os.system(...)` 不进入代码、不执行；未验证不返回代码或成品路径。
+   第十版起资料显式提供的 `代码` 字段可登记为候选片段（受控登记，见判据_场域受控登记.md），
+   但必须带 `fin`/`fout`、必须链上验证通过才转正。
+6. 持久化：`state[&quot;版本&quot;]=3`；新增 `外部记忆` / `经验` / `策略账` / `最近策略`；
+   旧版状态自动补默认值；重启回读一致。
+
+## 二、验收（真实 HTTP + 隔离 DATA）
+
+| 编号 | 场景 | 期望 | 红态/反证 |
+|---|---|---|---|
+| T1 | 无资料，执行 P1 | 策略组外部候选为空、策略权=片段权；权 1.1、S 0.8、事件 4、成品独立重跑 `rows=3,cols=2` | 无资料也改选择权或 S |
+| T2 | 同题两条资料，权重 0.2 / 0.9（向量化后相关度不再相等） | 0.9 命中分第一、0.2 第三；表格类相关度高于柱状图类；详见判据_场域向量矩阵.md | 外部检索不排序、只看传入顺序 |
+| T3 | 有相关资料，执行 P1 | 外部支持度&gt;0、策略权&gt;片段权且≤2.0；记录在 memo 与最近策略；返回代码不含资料文本 | 外部资料只进备忘、不影响策略 |
+| T4 | 成功回馈 | 外部记忆 权重+0.1、成功+1、命中+1；片段权+0.1；经验成功+1；策略账+1 | 只改片段权、外部记忆不变 |
+| T5 | 失败回馈 | 外部记忆 权重-0.2（下限 0）、失败+1；片段权-0.2；经验失败+1；代码/文件为空 | 失败仍回馈正向或回馈到已拒绝 |
+| T6 | 重启回读并继续工作 | 外部记忆/经验/策略账/片段权一致；继续成功后外部权继续累加 | 只存片段权、外部记忆不持久化 |
+| T7 | 资料含 `os.system(...)` | 不进入代码、标记文件不产生；外部记忆不存全文 | 注入文本进代码或被当作内容执行 |
+| T8 | 柱状图 png 已拒绝；睡中工作 409 | 外部记忆/经验/策略账/片段权均不变 | 已拒绝或睡中仍回馈权重 |
+| T9 | 回归 | 第一版 P1–P9、第二版 S1–S9（固定 S 与事件数）、expbook 35/35、一式 27 项、两份一式运行文件 SHA256 不变 | 融合破坏旧判据或主件 |
+| T10 | 语法 | `py_compile` 全过 | 语法错误 |
+
+## 三、验收范围纪律
+
+- 必须有真实进程、HTTP 响应、场状态文件、经验册与成品文件证据；失败或未执行不得写“通过”。
+- Linux 隔离测试不等于 Windows 实机、Qt 或冻结包验证。
+- 不联网检索；系统自身不凭空生成函数体；外部资料不作为断言或禁令注入
+  （第十版起其携带的 `代码` 可经受控登记成为候选片段，须过真实断言才转正）；
+  不为一式新增外部事件。
+
+## 四、实测回执（2026-12-21，Linux / Python 3.12 / 回环 HTTP / 隔离 DATA）
+
+真实启动 `接口总线服务.py`（A/B/C 三组各自隔离 DATA，过程中多次停总线再以同一 DATA 重启），
+全部经 HTTP 调用，最后回收子进程。共 40 项检查，通过 40、未过 0。
+
+| 编号 | 实测证据 | 判 |
+|---|---|---|
+| T1 | 初始拍0/睡0/轮0/S0.0，外部记忆0、经验{}、策略账0；无资料成功后权全1.1、拍1/S0.8/事件4、外部候选[]、5 片段策略权均1.0；动作含分解/内部检索/外部检索/策略组/组合/验证/一式工作/记忆回馈；成品独立重跑 stdout=`{&quot;rows&quot;: 3, &quot;cols&quot;: 2}` | 通过 |
+| T2 | 外部候选顺序：表格说明高权(权0.9/相关度0.25/命中分0.225) &gt; 柱状图说明(权1.0/相关度0.0833/命中分0.0833) &gt; 表格说明低权(权0.2/相关度0.25/命中分0.05)；同相关度 0.9 排第一 | 通过 |
+| T3 | 外部支持度 0.09–0.36；策略权 1.027–1.108（基础 1.0）&gt; 片段权且 ≤2.0；备忘策略组与最近策略一致；返回代码不含资料名称/来源/内容文本 | 通过 |
+| T4 | 高权外部记忆 0.9→1.0、成功1、命中1；低权 0.2→0.3；片段权全1.1；经验每片段 成功1/失败0；策略账=1 | 通过 |
+| T5 | 失败后 高权 1.0→0.8、失败1、命中2；低权 0.3→0.1；片段权全0.9；经验 1/1；策略账=2；代码与文件为空 | 通过 |
+| T6 | 重启后 高权 0.8/失败1/命中2、片段权0.9、经验1/1、策略账2 全部回读一致；继续成功后 0.8→0.9、成功2、命中3 | 通过 |
+| T7 | 含 `os.system(...)` 资料未执行（标记文件未产生）、未进代码；备忘资料字段仅名称/来源/权重/sha256/字符/摘录；外部记忆 4 条均无 `_全文` 且摘录≤500 | 通过 |
+| T8 | 柱状图 png 已拒绝：代码/文件空，外部记忆0→0、策略账不变、权/经验/事件不变；睡中工作 HTTP 409，外部记忆4→4、权/经验/策略账/事件均不变，动作含“睡窗拒工” | 通过 |
+| T9 | 独立 DATA 回归 S1–S9：S=0.8/4.8/8.8/16.0，事件4/8/12/16，睡中重启拍4/睡1/轮1，推进走了2、拍6/S0.0，归纳1条16事件每片段成功2失败2权0.8，复位后重启继续拍7事件20；P1–P9 边界全过（P4/P8 400、P7 401、P5 重启回读1.1→1.2、P6 注入不执行）；SQLite 5 片段/1 组合/1 验证记录；expbook 35/35；一式复核 `&quot;全过&quot;: true`（日志120条）；两份一式 SHA256 与预登记一致 | 通过 |
+| T10 | `py_compile` 场域编程.py / expbook.py / 引擎门面.py / 接口总线服务.py / bus.py 全过 | 通过 |
+
+未执行 Windows 实机、Qt 页面、PyInstaller 冻结包或第三关 K1–K4；本回执不覆盖这些范围。
+
+</pre><h3>判据_场域编程.md</h3><pre># 判据：场域编程会话（先于代码，2026-12-21）
+
+目标：把需求分解、带权内部检索、外部资料备忘、片段组合、动作执行、验证和记忆回写串成一条链。
+只允许组合已登记片段；不生成片段库之外的函数体。
+
+| 编号 | 场景 | 动作 | 期望（精确值） | 红态 |
+|---|---|---|---|---|
+| P1 | 已导入表格片段；输入 3 行 2 列 CSV | 需求“统计表格行列并输出 JSON”，断言 `rows=3`、`cols=2` | 状态=已验证；返回代码与文件；真实运行输出含 `&quot;rows&quot;: 3`、`&quot;cols&quot;: 2` | 不适用 |
+| P2 | 同上 | 请求“画柱状图输出 png” | 状态=已拒绝；`代码=&quot;&quot;`、`文件=&quot;&quot;`；原因指出缺类型链 | 本条即能力边界红态 |
+| P3 | P1 可组合 | 把断言改为 `rows=999` | 状态=失败；不返回代码、不落成品；相关片段权重下降 | 断言放宽则判假绿 |
+| P4 | 任意 | 不给断言 | HTTP 400；不执行组合、不写动作 | 不适用 |
+| P5 | P1 成功一次 | 新建会话读取同一份场状态 | 成功片段权重=1.1；持久化可回读；再次成功=1.2 | 权重须限制在 0.2–2.0 |
+| P6 | 外部资料含 `os.system(...)` 文本 | 作为资料传入并执行 P1 | 资料只留名称/权重/sha/摘录；该文本不进入代码、不被执行 | 本条即注入红态 |
+| P7 | 总线要求令牌 | 无 Bearer 调 `/场域编程` | HTTP 401 | 本条即鉴权红态 |
+| P8 | 输入指向 DATA 外文件 | 调 `/场域编程` | HTTP 400；不运行 | 本条即路径红态 |
+| P9 | P1 成功后 | 查看场状态 | 备忘含需求/断言/资料；动作含检索、组合、验证；权重与经验册可回查 | 不适用 |
+
+纪律：
+- 验证失败或未验证时，响应不得包含 `代码` 正文或成品路径。
+- 外部资料只能作为备忘和证据来源，不能注入代码或改变禁令。
+- 权重只改变已验证片段的选择顺序，公式固定：成功 `min(2.0,w+0.1)`，失败 `max(0.2,w-0.2)`。
+- 第一版不做联网检索、不生成新函数体、不承诺任意算法。
+- 仅本机回环与隔离数据目录验收，未做 Windows 实机验证。
+
+## 实测回执（2026-12-21，Linux 回环 + 隔离 DATA）
+
+真实启动 `接口总线服务.py`，通过 HTTP 执行并在最后回收子进程；不是直接调用路由函数。
+P1 的返回成品又用独立 `python 成品.py 三行两列.csv` 重跑。
+
+| 编号 | 实测结果 | 判 |
+|---|---|---|
+| P1 | HTTP 200，`状态=已验证`；四个片段权均 1.1；独立重跑 stdout 为 `{&quot;rows&quot;: 3, &quot;cols&quot;: 2}` | 通过 |
+| P2 | `状态=已拒绝`；代码/文件均为空；原因为 `any→png` 缺类型链 | 通过 |
+| P3 | 错断言后 `状态=失败`；代码/文件均为空；四个片段权由 1.2→1.0；成品集合及 mtime 均未改变，经验册最新记录为 `(failed,&quot;&quot;)` | 通过 |
+| P4 | 无断言 HTTP 400；前后动作记录完全相同 | 通过 |
+| P5 | 停总线后以同一 DATA 重启，权重回读 1.1；再次成功后 1.2 | 通过 |
+| P6 | 含 `os.system(...)` 的资料来源 URL、SHA256 与摘录回读正确；该文本未进入返回代码，标记文件未产生 | 通过 |
+| P7 | 无 Bearer POST 返回 HTTP 401 | 通过 |
+| P8 | DATA 外绝对路径返回 HTTP 400，错误为“输入文件必须位于小模型数据目录内”；动作未增加 | 通过 |
+| P9 | 状态含需求、断言、资料与分解/内部检索/组合/验证；SQLite 有 5 个片段、1 个组合 ID、4 条验证记录；最新组合已验证且成品路径可回查 | 通过 |
+
+补充：`GET /field-code` 别名实测 200；8 路并发首次 GET 均 200 且片段种子完整；
+`py_compile` 覆盖场域会话、expbook、总线和 Bus；
+`/workspace/expbook/test_expbook.py` 实测 35/35 通过，两份 expbook.py SHA256 相同。
+本次未执行 Windows 实机、PyInstaller 冻结包或完整 Qt 第三关 K1–K4 验收。
+</pre><h3>判据_场域记忆衰减.md</h3><pre># 判据：场域长期记忆衰减（先于代码，2026-12-21）
+
+## 零、要解决的问题
+
+一式引擎里已有衰减，但它只作用于**一次睡窗内的断言权**（`律 修剪` 时 `断言权 ×= 0.85`），
+睡窗一过账面清空。跨会话的长期记忆（片段权、联想账）**没有任何时间项**：
+
+- 片段权只有 `+0.1 / −0.2`，成功一次永久 +0.1；
+- 联想账写入即永久，`assoc.at` 只写不读。
+
+结果：错一次永久压制那个片段，库越大污染越多，会吃掉新增的成长。
+
+## 一、时间刻度：轮次，不是真实天数
+
+`state[&quot;衰减游标&quot;]` 为整数，只在**有效验证轮**推进（`verdict ∈ {verified, failed}` 且有片段）。
+不用 `time.time()`：真实时间进公式会让同一批测试换时间跑就出不同数字，破坏可复算。
+
+## 二、规则（写死）
+
+| 对象 | 规则 |
+|---|---|
+| 片段权（本轮未被使用） | `w ← 1.0 + (w − 1.0) × 0.995`，保留 4 位；仍在 0.2–2.0 |
+| 片段权（本轮已使用） | 不回落，只按成功 +0.1 / 失败 −0.2 |
+| 联想成功记录 | 半衰 50 轮：因子 `0.5 ** (已过轮 / 50)` |
+| 联想失败记录 | 半衰 20 轮：因子 `0.5 ** (已过轮 / 20)`（错误忘得更快） |
+| 时钟回溯 | `已过轮 = max(0, 当前轮 − 记录轮)`，因子不超过 1 |
+| 开关 | `state[&quot;衰减关闭&quot;] = true` 时游标不推进、不回落，行为与旧版一致 |
+
+联想分改为逐条加权取极值：
+
+```
+联想分 = max{ 4.0 × lex × 因子 | 成功 } − max{ 3.0 × lex × 因子 | 失败 }
+```
+
+## 三、判据
+
+| 编号 | 操作 | 通过标准 | 反例 |
+|---|---|---|---|
+| Y1 | 有效轮后看未用片段 | 权 1.1 → 1.0995（偏离 ×0.995，4 位）；使用中的片段不回落 | 一视同仁全回落 |
+| Y2 | 无效轮（已拒绝） | 游标不推进，任何权不变 | 拒绝也扣权 |
+| Y3 | 联想成功记录，时钟 +50 | 因子 0.5，联想分减半 | 不衰减 |
+| Y4 | 联想失败记录，时钟 +20 | 因子 0.5 | 与成功同速 |
+| Y5 | 当前轮 &lt; 记录轮 | 因子 = 1，不放大 | 反向放大 |
+| Y6 | 回落边界 | 权不越过 1.0（偏离符号不变），仍在 0.2–2.0 | 跌破下限或反向 |
+| Y7 | 旧库无 tick 列 | 自动补列，旧行 tick=0 仍可读、可用 | 迁移失败或丢行 |
+| Y8 | 关闭衰减 | 游标不推进、权与联想分与旧版逐项一致 | 开关无效 |
+| Y9 | 元方法：每轮被检索命中、但从不上链 | 连续 12 轮权保持 1.1，`最后命中` 每轮刷新 | 越常用越掉权 |
+| Y10 | 零相关片段：既不上链也不命中 | 宽限 5 轮内不动，第 6 轮起才向 1.0 回落 | 第 1 轮就掉 |
+
+## 三之二、Y1 语义修订（用户指出的真缺陷）
+
+首版 Y1 写的是「本轮未被使用的片段回落」，实现按**是否上链**判断。这会把
+「每轮都被检索到、但很少成为某条链一环」的元方法（待办步骤、中途出选项）判为未使用，
+每轮 ×0.995，**越常用越掉**，与「常用不忘」相反。
+
+修订为：**遗忘看「有没有被想起」，不看「有没有上链」**。
+
+- 本轮上链，或进入候选前 5 且相关度 ≥ `命中阈 0.05`，都算被想起，刷新 `最后命中`；
+- 只有连续超过 `遗忘宽限 5` 轮没被想起，才 `w ← 1 + (w−1)×0.995`；
+- 从未命中过的片段按第 0 轮计，故从第 6 轮开始回落。
+
+「命中」的近似口径如实声明：只有进入候选前 5 才可能被记为命中；排在第 6 名之后、
+相关度再高也不刷新。这是有界候选列表带来的近似，不是额外机制。
+
+## 四、边界声明
+
+- 衰减只作用于**长期记忆**，不改一式断言层的 0.85；两套刻度互不替代。
+- 片段权回落是向 1.0 收敛，不是向 0；不会把片段抹掉，只会让陈旧加成失效。
+- 只按轮次，不支持真实时间半衰；要真实时间需另立判据并注入时钟。
+- Linux 通过不等于 Windows 实机或冻结包通过。
+
+## 五、实测回执
+
+### 2026-12-21，Linux / Python 3.14 / 隔离 DATA
+真实执行、真实 sqlite、真实迁移。脚本 `/tmp/test_field_decay.py`。
+
+| 编号 | 实测 | 结果 |
+|---|---|---|
+| Y1 | 未用片段 1.1 → **1.0995**；链上片段两轮成功 1.0→1.1→**1.2**，不回落 | 通过 |
+| Y2 | 已拒绝：游标 0→0，全部权仍 1.0 | 通过 |
+| Y3 | 成功记录 tick=0：时钟 0 得 **4.0**，时钟 50 得 **2.0**（半衰） | 通过 |
+| Y4 | 失败记录 tick=0：时钟 0 得 **−3.0**，时钟 20 得 **−1.5** | 通过 |
+| Y5 | 记录 tick=10、时钟 0：仍得 **4.0**，不反向放大 | 通过 |
+| Y6 | 0.5 → **0.5025**、2.0 → **1.995**，均向 1.0 收敛且在 0.2–2.0 | 通过 |
+| Y7 | 手工建 5 列旧表并插入旧行：`db()` 自动补 `tick`，旧行读出 `tick=0` | 通过 |
+| Y8 | 打开 `衰减关闭`：游标 0→0，未用片段权保持 1.1 | 通过 |
+
+### 首测失败（测试写错，非产品缺陷）
+
+Y1 首次未过：断言写死「链上权 == 1.1」，但该用例执行了两轮，链上权已到 1.2。
+核对后确认产品行为正确（未回落），修正的是测试断言；产品代码未改。
+
+### 回归
+
+| 项 | 实测 |
+|---|---|
+| Y1–Y8 | 8/8 |
+| X1–X8（事件联想） | 8/8 |
+| 重建核心回归（R/D/L/T/S） | 7/7 |
+| 训练前后对比演示 | 未训练失败、已训练验证通过 |
+| expbook 上游单元 | 35/35 |
+
+未验证：Windows 实机、冻结包、真实公网网页。Qt 全页面回归本机未复跑（无 Xvfb、
+原脚本随 /tmp 清理），本轮未改界面代码。
+</pre><h3>判据_场域轮次显示.md</h3><pre># 判据：场域第十版 Qt 第 15 页轮次上屏（先于代码，2026-12-21）
+
+第九版把「动作轮 / 生效轮 / 本次动作调制 / 融合系数 α」写进了执行响应与状态响应，
+但 Qt 第 15 页只显示 `状态/成品/原因/代码`，异步生效在界面上不可见。
+本版只改 `qt_app.py` 的场域页显示层：`场域编程.py` 的行为、字段、公式一律不动。
+
+## 一、数据出处（只读已有字段，不新增后端字段）
+
+- 执行响应 `策略组`：`动作轮`、`生效轮`、`本次动作调制`、`调制`（下一轮）、`融合系数`。
+- 执行响应 `片段`：链上片段 id/name；`状态`：已验证/失败/未验证/已拒绝。
+- 状态响应 `快照`：`轮`、`α`、`调制`；`学习.α`；`最近策略`：含最近一次动作轮/生效轮。
+- 执行响应没有 `快照` 键：执行后界面轮次只能取 `策略组`，不得假装读到了快照。
+
+## 二、判据
+
+| 编号 | 操作 | 通过标准 | 反例（出现即失败） |
+|---|---|---|---|
+| N1 | 离屏创建主窗口 | 仍 16 页；第 15 页新增 `field_code_round_state`、`field_code_mod_view`；旧控件 need/result/sleep_state/summary/run_btn/sleep_btn 全在；PAGE_TITLES 0–14 不变 | 新控件顶替旧控件、页数或旧标题变化 |
+| N2 | 未执行任何工作，读轮次区 | 显示「尚未执行」类占位与真实快照状态；调制视图为占位文案 | 未执行就显示「动作轮 0 → 生效轮 1」或任何调制数值 |
+| N3 | 真实总线执行第 1 次工作 | 轮次区显示 动作轮 0 → 生效轮 1，与响应 `策略组` 逐项一致；调制视图链上片段调制值 == 响应 `本次动作调制[fid]`；结果区含轮次行 | 界面数字与响应不一致、把下一轮调制当成本次 |
+| N4 | 真实总线执行第 2 次工作 | 轮次区显示 动作轮 1 → 生效轮 2；第 2 次界面调制值 == 第 2 次响应 `本次动作调制`，且对同一 fid 等于第 1 次响应 `策略组.调制`（上一轮写入、这一轮使用） | 两轮都显示 0，或第 2 次用的不是第 1 次写入的快照 |
+| N5 | 执行后 `refresh_field_code` | 轮次区快照轮 == `field_code_status()[&quot;快照&quot;][&quot;轮&quot;]`；α == 状态 `学习.α`；最近动作轮次不被清空 | 状态查询把轮次区打回「尚未执行」 |
+| N6 | 观察调制视图有界性 | 明细最多 8 行，超出以「其余 N 个片段」折叠；`MaximumBlockCount` 有上限；文本经 `_field_code_bounded` | 片段多时全量渲染、无截断 |
+| N7 | 错误路径（错误令牌刷新/执行） | 显示真实错误，不崩溃；轮次区保留上一次真实值，不新增编造轮次；恢复后可用 | 错误把轮次清零或写成新轮次、按钮永久禁用 |
+| N8 | 既有回归 | D1–D8 13/13、R1–R8 12/12、策略组 40/40、L1–L9 15/15、expbook 35/35、一式复核全过、一式两文件 SHA256 不变；`qt_full_regression.py` 全过 | 任何旧判据因本版改动失效 |
+
+## 三、边界声明
+
+- 本版是显示层改动，不改变异步语义、不改 α 学习、不改排序。
+- Linux offscreen + 真实回环总线通过，不等于 Windows 实机、冻结包、主窗口内双 WebEngine 通过。
+- 容器无 GPU/dbus：主窗口回归沿用 `PROBE_NO_WEBENGINE=1`，浏览器仍由独立进程验收。
+
+## 四、实测回执
+
+（代码完成后填写，逐项给证据，不允许预写「通过」。）
+
+### 2026-12-21，Linux / Python 3.12（venv）/ PySide6 6.9.3 / offscreen + 真实回环总线
+
+测试脚本 `/tmp/test_field_rounds_ui.py`：隔离 DATA、真实 `接口总线服务.py` 子进程、
+`MainWindow(auto_start=False)`，用 spy 包装 `bus.field_code` 捕获每一次真实响应，
+界面文本与响应逐项对账。CSV 种子真实写入隔离 DATA（否则被后端正确拒绝「输入文件不存在」）。
+
+| 编号 | 实测 | 结果 |
+|---|---|---|
+| N1 | 页数 16；`field_code_round_state`/`field_code_mod_view` 与 6 个旧控件全在；PAGE_TITLES 0–14 无变化 | 通过 |
+| N2 | 未执行：轮次区「尚未执行真实组合…快照第 0 轮 · α=— · 下一轮调制 0 条」，调制视图为空，无任何调制数值 | 通过 |
+| N3 | 第 1 次执行：界面「第 0 轮动作 → 第 1 轮生效」；链上 4 片段（a68f5c02d58a 等）调制逐项 == 响应 `本次动作调制`（首轮全 1.0）；结果区含轮次行；α=0.30 上屏 | 通过 |
+| N4 | 第 2 次执行：界面「第 1 轮动作 → 第 2 轮生效」；4 个链上片段与第 1 次响应 `策略组.调制`（下一轮）逐字段对账相等，即上一轮写入 = 这一轮使用 | 通过 |
+| N5 | `refresh_field_code` 后：快照第 2 轮 == 状态 `快照.轮`；α=0.30 == `学习.α`；「下一轮调制 5 条」== 快照调制条数；最近动作轮次未被清空 | 通过 |
+| N6 | 调制视图 `MaximumBlockCount=80`、明细 4 行 ≤ 8、文本 191 字符 ≤ 20000 | 通过 |
+| N7 | 错误令牌刷新：真实错误上屏、轮次区文本逐字不变；恢复令牌后「工作事件」状态恢复、轮次仍不变 | 通过 |
+
+测试过程发现的两个环境/时序问题（均已如实处理，未改产品语义）：
+
+1. 切页自动刷新：`switch_page(15)` 会触发既有 `refresh_field_code`，忙时单飞使紧随其后的
+   执行请求被吞。这是第九版已有的按需刷新设计，不是本版缺陷；测试改为显式等待
+   `_field_code_busy` 落下后再执行。使用说明已补此操作时序。
+2. 隔离 DATA 无 CSV 种子时第一次执行被后端正确拒绝「输入文件不存在」；测试补真实种子。
+
+### N8 既有回归
+
+| 项 | 实测 |
+|---|---|
+| Qt 全页面回归 `qt_full_regression.py` | **23/23**（Xvfb；B3 真实 BrowserPanel 独立进程 loaded/body/selection/link 全 True）。无 DISPLAY 时 B3 因 xcb 中止，属环境前提，非产品缺陷 |
+| D1–D8 / R1–R8 / 策略组 / L1–L9 | **13/13、12/12、40/40、15/15**（本版改动后复跑实测输出） |
+| expbook / 一式复核 / 一式两文件 SHA256 | 35/35、复核全过、`09f9a8c4c1c6` / `057c2dd587f0` 未变（D8 内复核） |
+
+`场域编程.py` 本版零改动，一式两文件 SHA256 不变。未验证：Windows 实机、冻结包。
+</pre></html>

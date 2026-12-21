@@ -1,0 +1,719 @@
+# -*- coding: utf-8 -*-
+"""场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
+
+组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
+经登记成为「候选片段」（probed=0，未自检），本轮即可参与组合尝试；只有链上真实
+通过断言（verdict=verified）才转正为 probed=1，并才获得片段权收益。
+安全底线只剩一条：未通过断言的组合不得当作成品输出（compose 只在 verified 落盘）。
+
+外部资料仍按证据计分（外部检索、外部支持度、外部记忆权），但它携带的代码可以
+被登记——这是「记住老师给的公式」，不是「发明公式」。验证结果回馈三类记忆权重：
+片段验证权、外部记忆权与经验计数；一式睡窗不改片段验证权，复位归纳只聚合
+真实工作结果，事件批持久化后可重放续跑。
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+import zlib
+
+_字块式 = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
+外部记忆上限 = 100
+策略账上限 = 50
+向量维 = 256
+融合系数初值 = 0.30
+学习率 = 0.02
+α下限, α上限 = 0.05, 1.0
+扩散系数 = 0.5          # 预注册：邻域强度对排序的贡献权重，未标定
+边加, 边减 = 0.10, 0.05  # 预注册：共现边权步长
+结晶阈 = 3              # 预注册：同一链成功多少次后结晶成件
+
+
+def _字块(text):
+    out = set()
+    for chunk in _字块式.findall(str(text or "").lower()):
+        if chunk.isascii():
+            if len(chunk) >= 2:
+                out.add(chunk)
+        elif len(chunk) == 1:
+            out.add(chunk)
+        else:
+            for i in range(len(chunk) - 1):
+                out.add(chunk[i:i + 2])
+    return out
+
+
+def _向量(text, 维=None):
+    """确定性特征哈希向量：字块 → crc32 定位 + 符号，tf 加权后 L2 归一。
+
+    不是学习出来的语义嵌入；同一文本在任何进程都得同一向量（不用内置 hash）。
+    """
+    d = 向量维 if 维 is None else max(8, int(维))
+    v = [0.0] * d
+    tf = {}
+    for 块 in _字块(text):
+        tf[块] = tf.get(块, 0) + 1
+    for 块, n in tf.items():
+        h = zlib.crc32(块.encode("utf-8"))
+        v[h % d] += (-1.0 if (h >> 16) & 1 else 1.0) * (1.0 + math.log(n))
+    norm = math.sqrt(sum(x * x for x in v))
+    if norm > 0.0:
+        v = [x / norm for x in v]
+    return v
+
+
+def _转置(M):
+    return [list(col) for col in zip(*M)] if M else []
+
+
+def _矩阵乘(A, B):
+    """A: m×k，B: k×n → m×n；空矩阵返回 []，维度不符由调用方保证。"""
+    if not A or not B:
+        return []
+    return [[sum(x * y for x, y in zip(row, col)) for col in _转置(B)] for row in A]
+
+
+def _余弦矩阵(查询表, 文档表, 维=None):
+    """Q(m×d) · Dᵀ(d×n) → m×n。输入已 L2 归一，点积即余弦。"""
+    Q = [_向量(t, 维) for t in 查询表]
+    D = [_向量(t, 维) for t in 文档表]
+    if not Q or not D:
+        return [[0.0] * len(D) for _ in Q]
+    return _矩阵乘(Q, _转置(D))
+
+
+class 睡窗拒工(RuntimeError):
+    pass
+
+
+class 场域编程会话:
+    种类 = "场域编程"
+
+    def __init__(self, data_dir):
+        self.data_dir = os.path.realpath(data_dir)
+        self.root = os.path.join(self.data_dir, "场域编程")
+        os.makedirs(self.root, exist_ok=True)
+        self.db_path = os.path.join(self.root, "经验册.db")
+        self.state_path = os.path.join(self.root, "场状态.json")
+        self._lock = threading.RLock()
+        import expbook
+        import 引擎门面
+        self.exp = expbook
+        self.exp.DB = self.db_path
+        self.state = self._load_state()
+        if not self.state.get("种子已导入"):
+            base = os.path.dirname(os.path.abspath(__file__))
+            for name in ("frags.example.json", "frags.assoc.json"):
+                self.exp.frag_import(os.path.join(base, name))
+            self.state["种子已导入"] = True
+            self._save_state()
+        self.yishi = 引擎门面.一式会话(课程=False, 压缩影子账=True)
+        for 批 in self.state["引擎批"]:
+            self.yishi.外部拍(批)
+
+    def _load_state(self):
+        if os.path.isfile(self.state_path):
+            with open(self.state_path, encoding="utf-8") as f:
+                state = json.load(f)
+            if not isinstance(state, dict):
+                raise ValueError("场状态必须是 JSON 对象")
+        else:
+            state = {}
+        state["版本"] = 3
+        state.setdefault("权", {})
+        state.setdefault("动作", [])
+        state.setdefault("最近备忘", {})
+        state.setdefault("引擎批", [])
+        state.setdefault("工作事件", [])
+        state.setdefault("归纳账", [])
+        state.setdefault("归纳游标", 0)
+        state.setdefault("外部记忆", {})
+        state.setdefault("经验", {})
+        state.setdefault("策略账", [])
+        state.setdefault("最近策略", {})
+        state.setdefault("学习", {"α": 融合系数初值, "支持均值": None,
+                                  "样本": 0, "轨迹": []})
+        state.setdefault("快照", {"调制": {}, "α": 融合系数初值, "轮": 0})
+        state.setdefault("衰减游标", 0)
+        state.setdefault("衰减关闭", False)
+        state.setdefault("题和", {})
+        state.setdefault("链账", {})
+        state.setdefault("结晶", {})
+        return state
+
+    def _save_state(self):
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, self.state_path)
+
+    def _动作(self, kind, summary, ok=True):
+        self.state["动作"].append({"时间": int(time.time()), "动作": kind,
+                                   "摘要": str(summary)[:500], "ok": bool(ok)})
+        self.state["动作"] = self.state["动作"][-100:]
+
+    def _学习(self, 链上支持, verdict):
+        """按真实结果调融合系数 α：跟踪「外部支持度相对高低」与成败的相关性。
+
+        e = 2×(y−0.5)×(s−μ)：支持度高于历史均值且成功 → e>0 → α 增；
+        高于均值却失败、或低于均值却成功 → α 减。首样本只建参照，不改 α。
+        """
+        if not 链上支持:
+            return None
+        st = self.state["学习"]
+        s = round(sum(链上支持) / len(链上支持), 6)
+        y = 1.0 if verdict == "verified" else 0.0
+        μ = st.get("支持均值")
+        前 = float(st["α"])
+        row = {"时间": int(time.time()), "支持度": round(s, 6),
+               "结果": "成功" if y else "失败", "α前": round(前, 6)}
+        if μ is None:
+            st["支持均值"] = round(s, 6)
+            row["说明"] = "首样本仅建参照"
+            row["α后"] = round(前, 6)
+        else:
+            μ = float(μ)
+            e = 2.0 * (y - 0.5) * (s - μ)
+            if abs(s - μ) <= 0.01:
+                后 = 前
+                row["说明"] = "支持度接近基线，不推动 α"
+            else:
+                后 = max(α下限, min(α上限, 前 + 学习率 * e))
+                st["α"] = round(后, 6)
+            st["支持均值"] = round(0.98 * μ + 0.02 * s, 6)
+            row.update({"误差": round(e, 6), "α后": round(后, 6)})
+        st["样本"] = int(st.get("样本", 0)) + 1
+        st["轨迹"] = (st.get("轨迹") or [])[-49:] + [row]
+        return row
+
+    def _取快照(self):
+        """取上一轮冻结的调制；首轮用当前片段权初始化，保证动作能立刻起。"""
+        snap = self.state.get("快照") or {}
+        if not snap.get("调制"):
+            snap = {"调制": {}, "α": float(self.state["学习"]["α"]), "轮": 0,
+                    "时间": int(time.time())}
+            self.state["快照"] = snap
+        return snap
+
+    def _更新快照(self, 调制, α):
+        """动作结束后写入下一轮调制；轮次单调递增。"""
+        旧 = int((self.state.get("快照") or {}).get("轮", 0))
+        self.state["快照"] = {"调制": {k: round(float(v), 4) for k, v in 调制.items()},
+                              "α": round(float(α), 6), "轮": 旧 + 1,
+                              "时间": int(time.time())}
+
+    def _结晶(self, 功能, fragments, need, 签, 断言, 输入):
+        """把反复成功的链固化成单顶层函数片段；必须真自检通过才登记。
+
+        不过自检就不登记，库不受污染——这条与「未验证不得当成品」同一底线。
+        """
+        全 = {f["id"]: f for f in self.exp.frag()}
+        链 = [全[f["id"]] for f in fragments if f["id"] in 全]
+        if len(链) < 2 or not (链[0].get("source") or "").strip():
+            self.state["结晶"][签] = {"结果": "未结晶", "原因": "链不完整或缺起点表达式"}
+            return self.state["结晶"][签]
+        code, 宏名 = self.exp._macro_code(链)
+        脚本 = (code + "\ndef main():\n    v = " + 链[0]["source"].strip()
+                + "\n    v = " + 宏名 + "(v)\n    print(v)\n\n"
+                + "if __name__ == '__main__':\n    main()\n")
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, 宏名 + ".py")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(脚本)
+            res = self.exp.verify_code(功能 or "代码/组合", "结晶：" + need, p,
+                                       list(断言 or []), 0, 1, 60,
+                                       [sys.executable, p] + ([输入] if 输入 else []),
+                                       False, True)
+        if res.get("verdict") != "verified":
+            self.state["结晶"][签] = {"结果": "自检未过", "原因": str(res.get("reason"))[:200]}
+            self._动作("结晶未过", f"{宏名}：{self.state['结晶'][签]['原因']}", ok=False)
+            return self.state["结晶"][签]
+        item = self.exp.frag_add(功能, 宏名, need, 链[0]["fin"], 链[-1]["fout"],
+                                 code, source=链[0]["source"])
+        self.exp.frag_mark(item["id"], 1)
+        self.state["结晶"][签] = {"结果": "已结晶", "id": item["id"], "名称": 宏名,
+                                 "片段数": len(链)}
+        self._动作("链结晶", f"{宏名}：{len(链)} 段链固化为新片段 {item['id']}")
+        return self.state["结晶"][签]
+
+    def _引擎拍(self, 批, 事件=None):
+        前 = self.yishi.状态()
+        后 = self.yishi.外部拍(批)
+        self.state["引擎批"].append(list(批))
+        if 事件:
+            self.state["工作事件"].extend(事件)
+        if 前["睡"] and not 后["睡"]:
+            self._自动归纳(后)
+        return 后
+
+    def _自动归纳(self, 睡窗状态):
+        起 = int(self.state["归纳游标"])
+        事件 = self.state["工作事件"][起:]
+        片段 = {}
+        for event in 事件:
+            fid = event["片段"]
+            row = 片段.setdefault(fid, {"片段": fid, "成功": 0, "失败": 0,
+                                          "当前验证权": self.state["权"].get(fid, 1.0)})
+            row["成功" if event["结果"] == "已验证" else "失败"] += 1
+            row["当前验证权"] = self.state["权"].get(fid, 1.0)
+        self.state["归纳账"].append({
+            "序号": len(self.state["归纳账"]) + 1,
+            "复位拍": 睡窗状态["拍"], "事件数": len(事件),
+            "开始游标": 起, "结束游标": len(self.state["工作事件"]),
+            "片段": list(片段.values()), "一式睡后": 睡窗状态["睡后"]})
+        self.state["归纳游标"] = len(self.state["工作事件"])
+        self._动作("自动归纳", f"睡窗复位：{len(事件)} 条工作事件，{len(片段)} 个片段")
+
+    def 推进睡窗(self, 拍数=3):
+        请求 = max(1, min(int(拍数), 3))
+        with self._lock:
+            if not self.yishi.状态()["睡"]:
+                raise ValueError("当前不在睡窗；只有疲惫触发后才能推进空拍")
+            走了 = 0
+            for _ in range(请求):
+                if not self.yishi.状态()["睡"]:
+                    break
+                睡窗 = self._引擎拍([])
+                走了 += 1
+            self._动作("推进睡窗", f"空拍 {走了}；{睡窗['状态行']}")
+            self._save_state()
+            result = self.状态()
+            result.update({"ok": True, "动作结果": "推进睡窗", "走了": 走了})
+            return result
+
+    def _输入路径(self, value):
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        path = os.path.realpath(text if os.path.isabs(text)
+                                else os.path.join(self.data_dir, text))
+        if os.path.commonpath([self.data_dir, path]) != self.data_dir:
+            raise ValueError("输入文件必须位于小模型数据目录内")
+        if not os.path.isfile(path):
+            raise ValueError("输入文件不存在")
+        if os.path.getsize(path) > 1024 * 1024:
+            raise ValueError("输入文件超过 1 MiB")
+        return path
+
+    def _资料(self, rows):
+        if rows in (None, ""):
+            return []
+        if not isinstance(rows, list) or len(rows) > 10:
+            raise ValueError("资料必须是最多 10 条的数组")
+        result, total = [], 0
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("每条资料必须是对象")
+            name = str(row.get("名称") or "外部资料")[:120]
+            source = str(row.get("来源") or row.get("url") or name)[:500]
+            content = str(row.get("内容") or "")
+            code = str(row.get("代码") or "")
+            total += len(content) + len(code)
+            if total > 50000:
+                raise ValueError("外部资料合计超过 50000 字符")
+            weight = float(row.get("权重", 0.5))
+            类型 = row.get("类型") if isinstance(row.get("类型"), dict) else {}
+            result.append({"名称": name, "来源": source,
+                           "权重": max(0.0, min(1.0, weight)),
+                           "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                           "字符": len(content), "摘录": content[:500],
+                           "_全文": content, "_代码": code,
+                           "_fin": str(row.get("fin") or 类型.get("fin") or ""),
+                           "_fout": str(row.get("fout") or 类型.get("fout") or ""),
+                           "_功能": str(row.get("功能") or ""),
+                           "_起点": str(row.get("起点") or "")})
+        return result
+
+    @staticmethod
+    def _公开资料(sources):
+        return [{k: v for k, v in row.items() if not k.startswith("_")} for row in sources]
+
+    def _登记候选(self, sources, 功能):
+        """把资料携带的可运行代码登记为候选片段（probed=0）。
+
+        只登记、不生成：代码必须由资料原文给出，语法的错与类型缺失都只拒绝该条。
+        候选在本轮即可参与组合（compose 默认允许 probed=0），但只有链上真实验证
+        通过才转正为 probed=1，也才可能获得片段权收益。
+
+        注意 expbook 的 `source` 是「起点表达式」（会被拼成 v = <source>），不是溯源
+        字段；溯源与 sha256 记在场域自己的 候选登记 里，绝不写进 source。
+        """
+        登记, 账 = [], self.state.setdefault("候选登记", {})
+        for row in sources:
+            code = row.get("_代码") or ""
+            if not code.strip():
+                continue
+            fin, fout = row["_fin"], row["_fout"]
+            if not fin or not fout:
+                登记.append({"名称": row["名称"], "结果": "未登记",
+                             "原因": "缺 fin/fout 类型声明，无法参与类型链"})
+                continue
+            try:
+                compile(code, "<资料代码>", "exec")
+            except SyntaxError as exc:
+                登记.append({"名称": row["名称"], "结果": "未登记",
+                             "原因": f"代码语法错误：{exc.msg}"})
+                continue
+            need = f"{row['名称']} {row['_全文'][:120]}".strip()
+            起点 = str(row.get("_起点") or "").strip()
+            item = self.exp.frag_add(row["_功能"] or 功能, row["名称"], need, fin, fout,
+                                     code, source=起点)
+            账[item["id"]] = {"名称": row["名称"], "来源": row["来源"],
+                              "sha256": row["sha256"], "功能": row["_功能"] or 功能,
+                              "fin": fin, "fout": fout, "登记时间": int(time.time()),
+                              "状态": "候选" if item["probed"] == 0 else "已自检"}
+            登记.append({"名称": row["名称"], "结果": "候选已登记", "id": item["id"],
+                         "probed": item["probed"], "来源": row["来源"]})
+            self._动作("登记候选", f"{row['名称']} → {item['id']}（probed={item['probed']}）")
+        return 登记
+
+    def _外部检索(self, sources, 查询文本):
+        """外部检索：向量余弦 × 记忆权排序，去重后取前 3 条作策略组外部候选。"""
+        候选, 已见, 文档 = [], set(), []
+        for row in sources:
+            key = row["sha256"]
+            if key in 已见:
+                continue
+            已见.add(key)
+            文档.append((row, f"{row['名称']} {row['_全文'][:2000]}"))
+        if not 文档:
+            return []
+        余弦 = _余弦矩阵([查询文本], [text for _, text in 文档])[0]
+        for (row, _), 相关度 in zip(文档, 余弦):
+            key = row["sha256"]
+            旧 = self.state["外部记忆"].get(key)
+            记忆权 = float(旧["权重"]) if isinstance(旧, dict) else float(row["权重"])
+            记忆权 = round(max(0.0, min(1.0, 记忆权)), 3)
+            相关度 = round(max(0.0, min(1.0, float(相关度))), 4)
+            候选.append({"名称": row["名称"], "来源": row["来源"], "sha256": key,
+                         "权重": 记忆权, "传入权重": row["权重"], "相关度": 相关度,
+                         "命中分": round(相关度 * 记忆权, 4), "摘录": row["摘录"]})
+        候选.sort(key=lambda c: (-c["命中分"], -c["权重"], c["sha256"]))
+        return 候选[:3]
+
+    def _内部候选(self, pool, 查询文本, 支持表=None, α=None, 功能=None):
+        """带权检索：相关度在基座，调制因子只放大或缩小，绝不覆盖相关度。
+
+        相关度取双通道最大值：256 维特征哈希余弦 与 词元重合率（与组合器同一套 tok）。
+        余弦在中文短查询上会归零，词元通道兜底；词元稀疏时余弦兜底。
+        唯一排序键是参与度 = 相关度 × 调制；调制 = clamp(片段权×(1+α×外部支持度), 0.2, 2.0)。
+        """
+        if not pool:
+            return []
+        文本表 = [f"{f['name']} {f['need']}" for f in pool]
+        余弦 = _余弦矩阵([查询文本], 文本表)[0]
+        查询词 = self.exp.tok(查询文本)
+        查询词数 = max(1, len(查询词))
+        支持表 = 支持表 or [0.0] * len(pool)
+        α = 融合系数初值 if α is None else float(α)
+        题和 = self.state.get("题和", {})
+        rows = []
+        for frag, 余, 文本, 支持 in zip(pool, 余弦, 文本表, 支持表):
+            fid = frag["id"]
+            权 = float(self.state["权"].get(fid, 1.0))
+            词分 = len(查询词 & self.exp.tok(文本)) / 查询词数
+            相关度 = round(max(0.0, min(1.0, max(float(余), 词分))), 4)
+            调制 = round(max(0.2, min(2.0, 权 * (1 + α * float(支持)))), 4)
+            正, 负 = (题和.get("场域:%s:%s" % (功能, fid)) or [0, 0]) if 功能 else (0, 0)
+            情境 = round(int(正) / float(int(正) + int(负) + 1), 4)
+            经验 = self.state["经验"].get(fid, {})
+            rows.append({"id": fid, "名称": frag["name"], "需求": frag["need"],
+                         "相关度": 相关度, "余弦": round(float(余), 4),
+                         "词元": round(词分, 4), "片段权": round(权, 3),
+                         "外部支持": round(float(支持), 4), "调制": 调制,
+                         "参与度": round(相关度 * 调制, 4),
+                         "情境正": int(正), "情境负": int(负),
+                         "情境支持": 情境,
+                         "成功": int(经验.get("成功", 0)), "失败": int(经验.get("失败", 0))})
+        rows.sort(key=lambda r: (-r["参与度"], -r["相关度"], r["id"]))
+        return rows[:5]
+
+    def _外部支持度(self, 片段文本表, 外部候选):
+        """内部片段 × 外部候选 的余弦矩阵（m×n），再按候选记忆权取每行最大值。"""
+        if not 片段文本表 or not 外部候选:
+            return [0.0] * len(片段文本表)
+        候选文 = [f"{c['名称']} {c['摘录']}" for c in 外部候选]
+        M = _余弦矩阵(片段文本表, 候选文)
+        权重 = [float(c["权重"]) for c in 外部候选]
+        return [round(min(1.0, max((row[i] * 权重[i] for i in range(len(权重))), default=0.0)), 4)
+                for row in M]
+
+    def _外部回馈(self, 外部候选, verdict, status):
+        变化 = {}
+        for cand in 外部候选:
+            key = cand["sha256"]
+            旧 = self.state["外部记忆"].get(key, {})
+            旧权 = float(旧.get("权重", cand["权重"]))
+            if verdict == "verified":
+                新权 = min(1.0, 旧权 + 0.1)
+            else:
+                新权 = max(0.0, 旧权 - 0.2)
+            成功 = int(旧.get("成功", 0)) + (1 if verdict == "verified" else 0)
+            失败 = int(旧.get("失败", 0)) + (1 if verdict == "failed" else 0)
+            命中 = int(旧.get("命中", 0)) + 1
+            self.state["外部记忆"][key] = {
+                "名称": cand["名称"], "来源": cand["来源"], "权重": round(新权, 3),
+                "命中": 命中, "成功": 成功, "失败": 失败,
+                "最近结果": status, "最近时间": int(time.time()), "摘录": cand["摘录"]}
+            变化[key] = {"名称": cand["名称"], "旧权": round(旧权, 3),
+                         "新权": round(新权, 3), "成功": 成功, "失败": 失败, "命中": 命中}
+        if len(self.state["外部记忆"]) > 外部记忆上限:
+            rows = sorted(self.state["外部记忆"].items(),
+                          key=lambda kv: int(kv[1].get("最近时间", 0)))
+            for key, _ in rows[:len(self.state["外部记忆"]) - 外部记忆上限]:
+                self.state["外部记忆"].pop(key, None)
+        return 变化
+
+    def _外部摘要(self):
+        rows = [{"sha256": key, **{k: v for k, v in rec.items() if k != "摘录"}}
+                for key, rec in self.state["外部记忆"].items()]
+        rows.sort(key=lambda r: (-float(r.get("权重", 0.0)), r["名称"], r["sha256"]))
+        return {"总数": len(rows), "前10": rows[:10]}
+
+    def 执行(self, 需求, 断言, 输入="", 资料=None, 功能="代码/表格", 目标="str",
+             起点="any", 最长链=4, 联想=True):
+        need = str(需求 or "").strip()
+        if not need or len(need) > 4000:
+            raise ValueError("需求必须为 1–4000 字符")
+        if not isinstance(断言, list) or not (1 <= len(断言) <= 10):
+            raise ValueError("断言必须是 1–10 条的数组；没有断言不得输出代码")
+        asserts = [str(x)[:500] for x in 断言]
+        input_path = self._输入路径(输入)
+        sources = self._资料(资料)
+        max_len = max(1, min(int(最长链), 6))
+        with self._lock:
+            self.exp.DB = self.db_path
+            if self.yishi.状态()["睡"]:
+                睡窗 = self.yishi.状态()
+                self._动作("睡窗拒工", f"第{睡窗['轮']}轮：{need[:120]}", False)
+                self._save_state()
+                raise 睡窗拒工(f"一式正在睡窗第{睡窗['轮']}轮；请推进睡窗，当前不执行代码组合")
+            memo = {"需求": need, "断言": asserts,
+                    "输入": os.path.relpath(input_path, self.data_dir) if input_path else "",
+                    "资料": self._公开资料(sources), "状态": "检索中"}
+            self.state["最近备忘"] = memo
+            self._动作("分解", need)
+            # 准备材料先起：资料携带的代码先登记为候选，本轮就能参与组合；
+            # 权重仍走上一轮快照（异步生效），两者互不阻塞。
+            登记 = self._登记候选(sources, 功能)
+            if 登记:
+                memo["登记"] = 登记
+            pool = self.exp.frag()
+            查询文本 = need + " " + " ".join(asserts)
+            快照 = self._取快照()
+            动作轮 = int(快照.get("轮", 0))
+            调制 = dict(快照.get("调制") or {})
+            for frag in pool:
+                if frag["id"] not in 调制:
+                    调制[frag["id"]] = round(float(self.state["权"].get(frag["id"], 1.0)), 4)
+            self._动作("取快照", f"动作轮 {动作轮}；{len(调制)} 个片段调制先起")
+            try:
+                stream = io.StringIO()
+                with contextlib.redirect_stdout(stream):
+                    self.exp.compose(功能, need, 目标, 起点, max_len, False,
+                                     asserts, 0, 1, 60, True, input_path,
+                                     bool(联想), 调制)
+                lines = [x for x in stream.getvalue().splitlines() if x.strip()]
+                raw = json.loads(lines[-1]) if lines else {"ok": False, "reason": "组合器无返回"}
+                if "verdict" not in raw:
+                    memo["状态"] = "已拒绝"
+                    self._动作("组合", raw.get("reason", "没有可用类型链"), False)
+                    self._save_state()
+                    return self._响应("已拒绝", raw, memo)
+                verdict = raw["verdict"]
+                status = {"verified": "已验证", "failed": "失败",
+                          "unverified": "未验证"}[verdict]
+                fragments = raw.get("fragments", [])
+                有效 = verdict in ("verified", "failed") and bool(fragments)
+                changes, 外部变化, 学习行 = {}, {}, None
+                外部候选, 外部支持, 内部候选, 新调制 = [], {}, [], {}
+                α = float(self.state["学习"]["α"])
+                if 有效:
+                    联想 = []
+                    # 长期记忆的轮次时钟：只在本轮有效验证后推进；关闭时不推进
+                    if not self.state.get("衰减关闭"):
+                        self.state["衰减游标"] = int(self.state.get("衰减游标", 0)) + 1
+                    本轮 = int(self.state.get("衰减游标", 0))
+                    self.exp.衰减时钟 = 本轮
+                    for frag in fragments:
+                        fid = frag["id"]
+                        old = float(self.state["权"].get(fid, 1.0))
+                        new = min(2.0, old + 0.1) if verdict == "verified" else max(0.2, old - 0.2)
+                        self.state["权"][fid] = round(new, 3)
+                        changes[fid] = [round(old, 3), round(new, 3)]
+                        经验 = self.state["经验"].setdefault(fid, {"成功": 0, "失败": 0})
+                        经验["成功" if verdict == "verified" else "失败"] += 1
+                        # 事件联想：把「哪类需求用过谁、成没成」写回 assoc，
+                        # 供下一次同类需求检索时抬高/压低排序（幂等）。
+                        if self.exp.assoc_note(need, fid,
+                                               "事件成功" if verdict == "verified" else "事件失败",
+                                               tick=本轮):
+                            联想.append(fid)
+                    # 转正：只有链上且验证通过，候选才从 probed=0 升为 1（自检通过）
+                    if verdict == "verified":
+                        转正 = []
+                        for frag in fragments:
+                            fid = frag["id"]
+                            if any(项.get("id") == fid for 项 in 登记):
+                                if self.exp.frag_mark(fid, 1):
+                                    转正.append(fid)
+                                    self._动作("候选转正", f"{fid}：链上验证通过，probed=0→1")
+                        if 转正:
+                            memo["转正"] = 转正
+                    if 联想:
+                        memo["事件联想"] = 联想
+                    # 升维一：情境账（与一式 题和 同构，按「功能 × 片段」分账）
+                    题账 = self.state.setdefault("题和", {})
+                    for frag in fragments:
+                        题 = f"场域:{功能}:{frag['id']}"
+                        格 = 题账.setdefault(题, [0, 0])
+                        格[0 if verdict == "verified" else 1] += 1
+                    # 升维二：关联边（同一链上相邻片段共现）
+                    链id = [f["id"] for f in fragments]
+                    for a, b in zip(链id, 链id[1:]):
+                        self.exp.edge_add(a, b, 边加 if verdict == "verified" else -边减)
+                    # 升维三：链账与本链成功达阈后结晶成新片段
+                    if verdict == "verified" and len(链id) >= 2:
+                        签 = 功能 + "|" + ",".join(链id)
+                        链账 = self.state.setdefault("链账", {})
+                        链账[签] = int(链账.get(签, 0)) + 1
+                        if (链账[签] >= 结晶阈
+                                and 签 not in self.state.setdefault("结晶", {})):
+                            结晶结果 = self._结晶(功能, fragments, need, 签,
+                                                  asserts, input_path)
+                            if 结晶结果:
+                                memo["结晶"] = 结晶结果
+                    # 动作之后才算检索与调制：本轮资料只影响下一轮
+                    外部候选 = self._外部检索(sources, 查询文本)
+                    片段文本表 = [f"{f['name']} {f['need']}" for f in pool]
+                    支持表 = self._外部支持度(片段文本表, 外部候选)
+                    外部支持 = {f["id"]: sup for f, sup in zip(pool, 支持表)}
+                    内部候选 = self._内部候选(pool, 查询文本, 支持表, α, 功能)
+                    新调制 = {row["id"]: row["调制"] for row in 内部候选}
+                    外部变化 = self._外部回馈(外部候选, verdict, status)
+                    学习行 = self._学习([外部支持.get(f["id"], 0.0) for f in fragments]
+                                        if 外部候选 else [], verdict)
+                else:
+                    外部候选 = self._外部检索(sources, 查询文本)
+                    片段文本表 = [f"{f['name']} {f['need']}" for f in pool]
+                    支持表 = self._外部支持度(片段文本表, 外部候选)
+                    外部支持 = {f["id"]: sup for f, sup in zip(pool, 支持表)}
+                    内部候选 = self._内部候选(pool, 查询文本, 支持表, α, 功能)
+                    新调制 = {row["id"]: row["调制"] for row in 内部候选}
+                if 新调制:
+                    self._更新快照(新调制, α)
+                生效轮 = int((self.state.get("快照") or {}).get("轮", 动作轮 + 1))
+                策略组 = {"内部候选": 内部候选, "外部候选": 外部候选,
+                          "外部支持": 外部支持, "调制": 新调制 or 调制, "向量维": 向量维,
+                          "融合系数": α, "动作轮": 动作轮, "生效轮": 生效轮,
+                          "衰减游标": int(self.state.get("衰减游标", 0)),
+                          "本次动作调制": 调制,
+                          "规则": "先动起来：动作轮用上一轮快照调制；本轮检索与调制在动作后计算，"
+                                  "生效轮=动作轮+1。参与度=相关度×调制（唯一排序键）；"
+                                  "调制=片段权×(1+α×外部支持度)，限0.2–2.0；"
+                                  "相关度=特征哈希向量余弦（%d 维矩阵乘）；"
+                                  "α 初始 0.30，按真实结果学习；外部资料只作证据不进代码"
+                                  % 向量维}
+                memo["策略组"] = 策略组
+                self.state["最近策略"] = {"时间": int(time.time()), "需求": need[:200], **策略组}
+                self._动作("内部检索", f"{len(pool)} 个片段；经验 {len(self.state['经验'])} 条")
+                self._动作("外部检索", f"资料 {len(sources)} 条；入策略组 {len(外部候选)} 条；外部记忆 {len(self.state['外部记忆'])} 条")
+                self._动作("策略组", f"动作轮 {动作轮}；生效轮 {生效轮}；"
+                                    + ("外部候选：" + "、".join(c["名称"] for c in 外部候选)
+                                       if 外部候选 else "无外部候选；调制=片段权"))
+                memo.update({"状态": status, "片段": fragments, "权重变化": changes,
+                             "外部回馈": 外部变化, "学习": 学习行})
+                self._动作("组合", " -> ".join(raw.get("chain", [])) or "无链")
+                self._动作("验证", f"{status}：{raw.get('reason', '')}", verdict == "verified")
+                if 有效:
+                    self.state["策略账"].append({
+                        "时间": int(time.time()), "需求": need[:200], "结果": status,
+                        "片段": [f["id"] for f in fragments],
+                        "动作轮": 动作轮, "生效轮": 生效轮,
+                        "调制": {f["id"]: 调制.get(f["id"], 1.0) for f in fragments},
+                        "片段权变化": changes, "外部回馈": 外部变化})
+                    self.state["策略账"] = self.state["策略账"][-策略账上限:]
+                    批, 事件 = [], []
+                    for frag in fragments:
+                        fid = frag["id"]
+                        批.append({"文": "场域动作验证成功" if verdict == "verified" else "场域动作验证失败",
+                                   "题": f"场域验证:{fid}", "极": 1 if verdict == "verified" else -1,
+                                   "源": "真", "权": 1.0})
+                        事件.append({"时间": int(time.time()), "需求": need[:500], "片段": fid,
+                                     "结果": status, "验证权": self.state["权"].get(fid, 1.0)})
+                    睡窗 = self._引擎拍(批, 事件)
+                    self._动作("一式工作", f"{len(批)} 条断言；{睡窗['状态行']}")
+                    self._动作("记忆回馈", f"片段权 {len(changes)} 个；经验 {len(fragments)} 个；外部记忆 {len(外部变化)} 条")
+                self._save_state()
+                return self._响应(status, raw, memo)
+            except Exception as exc:
+                memo["状态"] = "失败"
+                self._动作("异常", str(exc), False)
+                self._save_state()
+                raise
+
+    def _响应(self, status, raw, memo):
+        verified = status == "已验证"
+        saved = str(raw.get("path") or "") if verified else ""
+        if saved:
+            saved = os.path.relpath(saved, self.data_dir)
+        return {"ok": verified, "状态": status, "需求": memo["需求"],
+                "代码": str(raw.get("code") or "") if verified else "",
+                "文件": saved, "片段": raw.get("fragments", []),
+                "验证": raw.get("gates", []), "原因": raw.get("reason", ""),
+                "可用类型链": raw.get("available", []), "备忘": memo,
+                "策略组": memo.get("策略组", {}),
+                "登记": memo.get("登记", []), "转正": memo.get("转正", []),
+                "事件联想": memo.get("事件联想", []),
+                "结晶": memo.get("结晶"),
+                "外部回馈": memo.get("外部回馈", {}),
+                "学习": memo.get("学习"),
+                "融合系数": float(self.state["学习"]["α"]),
+                "外部记忆": self._外部摘要(),
+                "动作": self.state["动作"][-12:],
+                "权": {f["id"]: self.state["权"].get(f["id"], 1.0)
+                       for f in raw.get("fragments", [])},
+                "睡窗": self.yishi.状态(), "工作事件数": len(self.state["工作事件"]),
+                "最近归纳": self.state["归纳账"][-1] if self.state["归纳账"] else None}
+
+    def 状态(self):
+        with self._lock:
+            self.exp.DB = self.db_path
+            frags = self.exp.frag()
+            return {"种类": self.种类, "片段数": len(frags),
+                    "候选片段": sum(1 for f in frags if int(f.get("probed", 0)) == 0),
+                    "自检通过": sum(1 for f in frags if int(f.get("probed", 0)) == 1),
+                    "事件联想": self.exp.assoc_count("事件"),
+                    "衰减游标": int(self.state.get("衰减游标", 0)),
+                    "衰减关闭": bool(self.state.get("衰减关闭")),
+                    "情境题数": len(self.state.get("题和", {})),
+                    "链账": len(self.state.get("链账", {})),
+                    "结晶": self.state.get("结晶", {}),
+                    "关联边": sum(1 for _ in self.exp._边池().items()),
+                    "权": dict(self.state["权"]), "备忘": self.state["最近备忘"],
+                    "动作": self.state["动作"][-20:],
+                    "睡窗": self.yishi.状态(), "工作事件数": len(self.state["工作事件"]),
+                    "工作事件": self.state["工作事件"][-20:],
+                    "归纳账": self.state["归纳账"][-20:], "归纳游标": self.state["归纳游标"],
+                    "引擎批数": len(self.state["引擎批"]), "引擎续跑": "按持久化事件批重放",
+                    "外部记忆": self._外部摘要(), "经验": dict(self.state["经验"]),
+                    "最近策略": self.state["最近策略"],
+                    "快照": {"轮": int(self.state["快照"].get("轮", 0)),
+                             "α": float(self.state["快照"].get("α", 融合系数初值)),
+                             "调制": dict(self.state["快照"].get("调制") or {})},
+                    "学习": {"α": float(self.state["学习"]["α"]),
+                             "支持均值": self.state["学习"].get("支持均值"),
+                             "样本": int(self.state["学习"].get("样本", 0)),
+                             "轨迹": (self.state["学习"].get("轨迹") or [])[-10:]},
+                    "策略账数": len(self.state["策略账"]),
+                    "策略账": self.state["策略账"][-10:],
+                    "成品目录": "场域编程/compose_out"}

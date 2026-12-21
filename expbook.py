@@ -38,6 +38,12 @@ def sim(a, b):
 
 _env_ms = os.environ.get("EXPBOOK_MIN_SCORE", "")
 MIN_SCORE = float(_env_ms) if _env_ms else None
+# 联想仲裁带宽：与最高字面分之差超过它，联想就不参与排序（强字面直接命中）
+仲裁带宽 = 3.0
+# 长期记忆衰减时钟（轮次）。由场域在每次组合前设置；独立运行 expbook 时为 0。
+衰减时钟 = 0
+# 关联边对排序的贡献权重（预注册，未标定）
+扩散权重 = 0.5
 
 # ---------- 特点提炼 ----------
 def fp(msg):
@@ -94,6 +100,11 @@ def db():
               "chain TEXT,verdict TEXT,path TEXT,at INTEGER)")
     c.execute("CREATE TABLE IF NOT EXISTS assoc(id TEXT PRIMARY KEY,need TEXT,fid TEXT,"
               "why TEXT,at INTEGER)")
+    try:  # 长期记忆衰减的时间刻度：旧库自动补列，旧行 tick=0
+        c.execute("ALTER TABLE assoc ADD COLUMN tick INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+    c.execute("CREATE TABLE IF NOT EXISTS edge(a TEXT,b TEXT,w REAL,PRIMARY KEY(a,b))")
     if c.execute("SELECT COUNT(*) FROM contract").fetchone()[0] == 0:
         c.executemany("INSERT INTO contract VALUES(?,?)", list(enumerate(CONTRACT0)))
     if c.execute("SELECT COUNT(*) FROM protocol").fetchone()[0] == 0:
@@ -582,6 +593,15 @@ def frag_reset():
     c = db(); c.execute("DELETE FROM frag"); c.commit(); c.close()
 
 
+def frag_mark(fid, probed):
+    """改自检态：0 未自检 / 1 自检通过 / 2 自检失败。用于候选片段经验证后转正。"""
+    probed = int(probed)
+    if probed not in (0, 1, 2):
+        raise ValueError("probed 只能是 0/1/2")
+    c = db(); n = c.execute("UPDATE frag SET probed=? WHERE id=?", (probed, fid)).rowcount
+    c.commit(); c.close(); return n
+
+
 def frag_import(path):
     data = json.loads(open(path, encoding="utf-8").read())
     if not isinstance(data, list):
@@ -608,16 +628,47 @@ def _frag_sig(f):
     return f"{f['fin']}->{f['fout']}"
 
 
-def _chain(pool, need, start, goal, max_len):
-    """按 fin/fout 类型链搜索；走不通就返回 None，绝不硬拼。"""
+def _chain(pool, need, start, goal, max_len, 联想池=None):
+    """按 fin/fout 类型链搜索；走不通就返回 None，绝不硬拼。
+
+    联想：读 assoc 中 why 以「事件」开头的行，按历史需求与本次需求的词面相似度
+    给片段加减分。成功事件抬高排序并可准入，失败事件压低排序但不封禁；
+    零字面交集不加分也不准入（不凭空猜）。
+    """
+    if 联想池 is None:
+        联想池 = _联想池()
+    边池 = _边池()
+
+    def 基分(f):
+        return _frag_score(need, f)
+
+    def 联分(f):
+        return _联想分(need, f["id"], 联想池)
+
+    def 扩分(f):
+        """邻域强度：与越多片段稳定共现，越容易被想起。"""
+        return 扩散权重 * float(边池.get(f["id"], 0.0))
+
+    基表 = {f["id"]: 基分(f) for f in pool}
+    最高基 = max(基表.values()) if 基表 else 0.0
+
+    def 总(f):
+        """联想与扩散只在字面接近时仲裁：与最高字面分差超过带宽就不参与。"""
+        b = 基表[f["id"]]
+        if b <= 0:
+            return 0.0
+        if 最高基 - b > 仲裁带宽:
+            return b
+        return b + 联分(f) + 扩分(f)
+
     def usable(f):
-        return _frag_score(need, f) > 0
+        return 基表[f["id"]] > 0
 
     entries = [f for f in pool if (f["source"] or "").strip()
                and (start == "any" or f["fin"] == start)]
     if not entries:
         return None, f"没有可作起点的片段（需要带 source 表达式；start={start}）"
-    entries.sort(key=lambda f: -_frag_score(need, f))
+    entries.sort(key=lambda f: -总(f))
     best = []
 
     def dfs(path, cur, used):
@@ -629,7 +680,7 @@ def _chain(pool, need, start, goal, max_len):
         if len(path) >= max_len:
             return False
         cands = [f for f in pool if f["fin"] == cur and f["id"] not in used and usable(f)]
-        cands.sort(key=lambda f: -_frag_score(need, f))
+        cands.sort(key=lambda f: -总(f))
         for f in cands:
             used.add(f["id"]); path.append(f)
             if dfs(path, f["fout"], used):
@@ -641,6 +692,114 @@ def _chain(pool, need, start, goal, max_len):
         if dfs([e], e["fout"], {e["id"]}):
             return best, ""
     return None, f"没有从 {start} 到 {goal} 的类型链：缺中间片段，拒绝拼凑"
+
+
+def _联想池():
+    """把 assoc 中「事件」行按片段归并：{fid: [(历史需求, why, 记录轮)]}。"""
+    c = db()
+    rows = c.execute("SELECT need,fid,why,tick FROM assoc WHERE why LIKE '事件%'").fetchall()
+    c.close()
+    池 = {}
+    for need, fid, why, tick in rows:
+        池.setdefault(fid, []).append((need or "", why or "", int(tick or 0)))
+    return 池
+
+
+def _联想分(need, fid, 池, 时钟=None):
+    """成功事件按词面相似度加分（×4），失败减分（×3）；按记录轮做半衰。
+
+    成功半衰 50 轮、失败 20 轮（错误忘得更快）；时钟回溯不减不增，因子封顶 1。
+    """
+    时钟 = 衰减时钟 if 时钟 is None else 时钟
+    加 = 减 = 0.0
+    for 旧需求, why, 记录轮 in 池.get(fid, ()):
+        s = lex(need, 旧需求)
+        if s <= 0.0:
+            continue
+        失败 = "失败" in why
+        半衰 = 20.0 if 失败 else 50.0
+        过 = max(0, int(时钟) - int(记录轮))
+        因子 = 0.5 ** (过 / 半衰)
+        if 失败:
+            减 = max(减, s * 3.0 * 因子)
+        else:
+            加 = max(加, s * 4.0 * 因子)
+    return 加 - 减
+
+
+def _边池():
+    """关联边按片段聚合：{fid: Σ边权}。"""
+    c = db()
+    rows = c.execute("SELECT a,b,w FROM edge").fetchall()
+    c.close()
+    池 = {}
+    for a, b, w in rows:
+        池[a] = 池.get(a, 0.0) + float(w)
+        池[b] = 池.get(b, 0.0) + float(w)
+    return 池
+
+
+def edge_add(a, b, delta):
+    """共现边权累加；不低于 0。失败不封禁，只削弱。"""
+    if not a or not b or a == b:
+        return 0
+    c = db()
+    c.execute("INSERT OR IGNORE INTO edge VALUES(?,?,0)", (a, b))
+    c.execute("UPDATE edge SET w=max(0, w+?) WHERE a=? AND b=?", (float(delta), a, b))
+    c.commit(); c.close(); return 1
+
+
+def edge_of(fid):
+    c = db()
+    n = c.execute("SELECT COUNT(*) FROM edge WHERE a=? OR b=?", (fid, fid)).fetchone()[0]
+    c.close(); return int(n)
+
+
+def _macro_code(chain):
+    """把一条已验证的链固化成「单顶层函数」片段：子函数内联为内部 def。
+
+    _frag_func 要求片段正好一个顶层函数，所以子函数必须放进函数体内。
+    """
+    imports, seen = [], set()
+    for f in chain:
+        for line in _frag_imports(f["code"]):
+            key = " ".join(line.split())
+            if key not in seen:
+                seen.add(key); imports.append(line)
+    names = [_frag_func(f["code"]) for f in chain]
+    宏名 = "宏_" + hashlib.sha1("|".join(f["id"] for f in chain).encode()).hexdigest()[:8]
+    lines = []
+    if imports:
+        lines.append("\n".join(imports))
+        lines.append("")
+    lines.append("def %s(v):" % 宏名)
+    for f in chain:
+        body = _frag_body(f["code"])
+        lines.append("\n".join("    " + ln if ln.strip() else "" for ln in body.splitlines()))
+    expr = "v"
+    for n in names:
+        expr = "%s(%s)" % (n, expr)
+    lines.append("    return " + expr)
+    return "\n".join(lines) + "\n", 宏名
+
+
+def assoc_note(need, fid, why, tick=0):
+    """写一条联想账（事件成功/事件失败）。同（需求,片段,理由）幂等。"""
+    key = hashlib.sha1(f"{need}|{fid}|{why}".encode("utf-8")).hexdigest()[:16]
+    c = db()
+    n = c.execute("INSERT OR IGNORE INTO assoc VALUES(?,?,?,?,?,?)",
+                  (key, str(need)[:500], fid, str(why)[:200], int(time.time()),
+                   int(tick))).rowcount
+    c.commit(); c.close(); return n
+
+
+def assoc_count(prefix=""):
+    c = db()
+    if prefix:
+        n = c.execute("SELECT COUNT(*) FROM assoc WHERE why LIKE ?", (prefix + "%",)).fetchone()[0]
+    else:
+        n = c.execute("SELECT COUNT(*) FROM assoc").fetchone()[0]
+    c.close(); return int(n)
 
 
 def _frag_body(code):
@@ -707,8 +866,9 @@ def compose(feature, need, goal="str", start="any", max_len=4, allow_unprobed=Fa
             ids = {f["name"]: f["id"] for f in chain}
             for name, reason in via.items():
                 aid = hashlib.sha1((need + name + reason).encode()).hexdigest()[:12]
-                cc.execute("INSERT OR REPLACE INTO assoc VALUES(?,?,?,?,?)",
-                           (aid, need, ids.get(name, ""), reason, int(time.time())))
+                cc.execute("INSERT OR REPLACE INTO assoc VALUES(?,?,?,?,?,?)",
+                           (aid, need, ids.get(name, ""), reason, int(time.time()),
+                            衰减时钟))
             cc.commit(); cc.close()
         else:
             why = why + "；联想扩展后：" + why2

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -106,7 +107,7 @@ class 场域编程会话:
         self._lock = threading.RLock()
         import expbook
         import 引擎门面
-        self.exp = expbook
+        self.exp = _册视图(expbook, self.db_path)
         self.exp.DB = self.db_path
         self.state = self._load_state()
         if not self.state.get("种子已导入"):
@@ -810,3 +811,49 @@ class 场域编程会话:
                     "策略账数": len(self.state["策略账"]),
                     "策略账": self.state["策略账"][-10:],
                     "成品目录": "场域编程/compose_out"}
+
+
+class _册视图:
+    """按会话绑定库的 expbook 代理。
+
+    expbook 的所有函数读模块级 `DB`，而 `self.exp` 若直接就是模块，两个会话会互相抢：
+    后建的那个把全局指针改走，先建的之后所有调用都读写别人的库（AT16 实测过）。
+    代理在**每次取属性前**把全局指针拨回自己，于是 `会话.exp.证据_add(...)` 这种
+    直接调模块函数的写法也不再串库。写属性（如 `衰减时钟`）照旧转发到模块。
+    """
+
+    def __init__(self, 模块, 路径):
+        object.__setattr__(self, "_模块", 模块)
+        object.__setattr__(self, "_路径", 路径)
+
+    def __getattr__(self, 名):
+        self._模块.DB = self._路径
+        return getattr(self._模块, 名)
+
+    def __setattr__(self, 名, 值):
+        setattr(self._模块, 名, 值)
+
+
+def _归位(方法):
+    """每个入口先把自己的库归位并持锁，再干活。
+
+    代理只管 expbook 访问；会话自身还读 `state`、写动作账，需要同一把锁串起来。
+    退出不还原：还原会让「公开方法→私有方法」的嵌套调用重回别人的库。
+    """
+
+    @functools.wraps(方法)
+    def 包(self, *args, **kwargs):
+        with self._lock:
+            self.exp.DB = self.db_path
+            return 方法(self, *args, **kwargs)
+    return 包
+
+
+for _名, _成员 in list(vars(场域编程会话).items()):
+    # 静态/类方法不碰 self，也没有会话状态可归位，包了反而会把 self 塞给它们
+    if _名.startswith("__") or isinstance(_成员, (staticmethod, classmethod)):
+        continue
+    if not callable(_成员):
+        continue
+    setattr(场域编程会话, _名, _归位(_成员))
+del _名, _成员

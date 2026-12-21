@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 18/18、expbook 上游 35/35。</p><h3>场域编程.py（812 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、expbook 上游 35/35。</p><h3>场域编程.py（859 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -106,7 +107,7 @@ class 场域编程会话:
         self._lock = threading.RLock()
         import expbook
         import 引擎门面
-        self.exp = expbook
+        self.exp = _册视图(expbook, self.db_path)
         self.exp.DB = self.db_path
         self.state = self._load_state()
         if not self.state.get(&quot;种子已导入&quot;):
@@ -810,6 +811,52 @@ class 场域编程会话:
                     &quot;策略账数&quot;: len(self.state[&quot;策略账&quot;]),
                     &quot;策略账&quot;: self.state[&quot;策略账&quot;][-10:],
                     &quot;成品目录&quot;: &quot;场域编程/compose_out&quot;}
+
+
+class _册视图:
+    &quot;&quot;&quot;按会话绑定库的 expbook 代理。
+
+    expbook 的所有函数读模块级 `DB`，而 `self.exp` 若直接就是模块，两个会话会互相抢：
+    后建的那个把全局指针改走，先建的之后所有调用都读写别人的库（AT16 实测过）。
+    代理在**每次取属性前**把全局指针拨回自己，于是 `会话.exp.证据_add(...)` 这种
+    直接调模块函数的写法也不再串库。写属性（如 `衰减时钟`）照旧转发到模块。
+    &quot;&quot;&quot;
+
+    def __init__(self, 模块, 路径):
+        object.__setattr__(self, &quot;_模块&quot;, 模块)
+        object.__setattr__(self, &quot;_路径&quot;, 路径)
+
+    def __getattr__(self, 名):
+        self._模块.DB = self._路径
+        return getattr(self._模块, 名)
+
+    def __setattr__(self, 名, 值):
+        setattr(self._模块, 名, 值)
+
+
+def _归位(方法):
+    &quot;&quot;&quot;每个入口先把自己的库归位并持锁，再干活。
+
+    代理只管 expbook 访问；会话自身还读 `state`、写动作账，需要同一把锁串起来。
+    退出不还原：还原会让「公开方法→私有方法」的嵌套调用重回别人的库。
+    &quot;&quot;&quot;
+
+    @functools.wraps(方法)
+    def 包(self, *args, **kwargs):
+        with self._lock:
+            self.exp.DB = self.db_path
+            return 方法(self, *args, **kwargs)
+    return 包
+
+
+for _名, _成员 in list(vars(场域编程会话).items()):
+    # 静态/类方法不碰 self，也没有会话状态可归位，包了反而会把 self 塞给它们
+    if _名.startswith(&quot;__&quot;) or isinstance(_成员, (staticmethod, classmethod)):
+        continue
+    if not callable(_成员):
+        continue
+    setattr(场域编程会话, _名, _归位(_成员))
+del _名, _成员
 </pre><h3>expbook.py（1707 行）</h3><pre>#!/usr/bin/env python3
 # expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
 # 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
@@ -3621,6 +3668,7 @@ e  = 2 × (y − 0.5) × (s − μ)
 | AT14 | 完整性 | 判定链恒可复算 | 任意时刻 `判定链_校验()` ok=True |
 | AT15 | 幂等 | 迁移跑三遍等价跑一遍 | 边数、链长均不因重跑变化 |
 | AT16 | 持久 | 跨会话同库一致 | 同 data_dir 重开，片段数/边数/链长相等 |
+| AT16b | 隔离 | 直接调 `会话.exp.*` 不串库 | 两会话交替时，边只落自己的库 |
 | AT17 | 隔离 | 框架层不带 code | `frag(含码=False)` 每条 `code == &quot;&quot;` |
 | AT18 | 一致 | 状态计数与全量一致 | `状态()` 的片段/未核数与 `frag()` 算出相等 |
 
@@ -3632,7 +3680,7 @@ e  = 2 × (y − 0.5) × (s − μ)
 
 ## 四、实测回执
 
-**18/18 全过**，零跳过（含子进程项）：
+**19/19 全过**，零跳过（含子进程项）：
 
 | 编号 | 实测 |
 |---|---|
@@ -3651,28 +3699,49 @@ e  = 2 × (y − 0.5) × (s − μ)
 | AT13 | 链长 `[1,2,3,4]` 严格递增 |
 | AT14 | `判定链_校验()` ok，4 环无误 |
 | AT15 | 连跑三遍迁移：边 `[1,1]`、链 `[4,4]` 完全不变 |
-| AT16 | 同 `data_dir` 重开：片段 `[6,6]`、边 `[1,1]`、链 `[4,4]` |
+| AT16 | 同 `data_dir` 重开：A=5、B=6，交替三轮恒 `(5,6)`，重开 A 仍 5 |
+| AT16b | 交替中 `S8.exp.证据_add` 后：S8 边数 `1`、S9 边数 `0`——代理归位生效 |
 | AT17 | 6 条框架层 `code` 全为空 |
-| AT18 | 状态 6 == 全量 6，证据边 1 == 1 |
+| AT18 | 状态 5 == 全量 5，证据边 0 == 0 |
 
 全量回归：证据 31、回归 16、口径 9、锚 9、锚接入 6、官方交叉 4、分权 6、
 权重分层 6、检索框架层 4、判定链 7、分层排序 6、上游 35，**全过**。
 
-### 两条实测暴露的坑（都是测试写法，产品未改）
+## 五、这轮的产品改动（与上一版不同）
+
+上一版 AT 是纯守卫、产品零改动。本轮为了修「多会话串库」动了产品：
+
+1. **`_册视图`**：`self.exp` 不再是 expbook 模块本体，而是按会话绑定库的代理，
+   `__getattr__` 里先把模块级 `DB` 拨到本库。这样 `会话.exp.证据_add(...)`
+   这种直接调模块函数的写法也不会串。
+2. **入口自动归位**：类定义后遍历一次，把非双下划线、非 static/classmethod 的方法
+   统一包一层「持锁 + 归位」。静态方法不碰 self，包了会把 self 塞进去（首跑就炸了）。
+
+为什么不做「expbook 全部函数加 db 参数」：那要动几十个函数签名与所有调用点，
+风险远大于收益。代理 + 入口归位是同一件事的最小侵入实现。
+
+### 仍然存在的边界
+
+- `expbook.衰减时钟` 同样是模块级，多会话下共享。当前只有场域在用，影响可控，未处理。
+- 代理归位是「取属性时」而不是「每次调用时」，**多线程**下若两次取属性之间被别的会话插进来，
+  仍可能串。单线程（当前唯一用法：Qt 主线程）安全。
+
+### 三条实测暴露的坑
 
 1. **AT16 首跑「边 [1,0]、链 [4,0]」**：`新会话()` 里手动设的 `expbook.DB = td/t.db`
    会被 `场域编程会话.__init__` 覆盖成 `td/场域编程/经验册.db`；我又拿 `dirname` 下钻了一层，
    于是 S4 打开的是 `td/场域编程/场域编程/经验册.db`——**另一个空库**。
-   教训：跨会话比较必须传同一个 `data_dir`，不能自己拼路径。
-2. **AT18 首跑「状态 6 / 全量 5」**：`expbook.DB` 是**模块级全局**，建 S4 时被抢走，
-   之后 `S3.exp.frag()` 读的其实是 S4 的库。修法是取全量前显式 `S3.exp.DB = S3.db_path`。
-   教训：这套设计里「会话」与「模块级 DB」不是一一绑定，写多会话测试必须每次归位。
+2. **AT18 首跑「状态 6 / 全量 5」**：`expbook.DB` 是模块级全局，建 S4 时被抢走，
+   之后 `S3.exp.frag()` 读的其实是 S4 的库。
+3. **加包装后 7 套判据全炸** `TypeError: _公开资料() takes 1 positional argument but 2 were given`
+   ——`_公开资料` 是 `@staticmethod`，被当成实例方法塞了 self。
+   修法是循环里跳过 `staticmethod` / `classmethod`。
 
 ### 一句实话
 
-这 18 项**一条产品代码都没改**——它们全都本来就成立。所以这份判据本轮产出为零功能，
-它的全部价值是：以后谁改了排序公式、聚合公式、向量实现、迁移逻辑、或动了会话与 DB 的绑定，
-这 18 项里必有一项当场报错。**守卫判据的成本是现在写，收益在未来某次改动**。
+前两条是**测试写法的错**，第三条是**我这轮修复自己的 bug**。
+真正修掉的是那个「埋着的坑」：会话与模块级 DB 不一一绑定。
+19 项里其余 16 项仍是纯守卫——它们本来就成立，价值在未来某次改动当场报错。
 </pre><h3>判据_场域官方交叉验证.md</h3><pre># 判据 AN：官方回放交叉验证与判定链复算
 
 ## 一、为什么要有这一套

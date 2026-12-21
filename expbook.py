@@ -1037,8 +1037,12 @@ def _frag_sig(f):
     return f"{f['fin']}->{f['fout']}"
 
 
-def _chain(pool, need, start, goal, max_len, 联想池=None):
+def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None):
     """按 fin/fout 类型链搜索；走不通就返回 None，绝不硬拼。
+
+    max_len=None 表示**不设深度上限**：并列的候选同时探索，深链不该被段数截断。
+    防爆炸不靠限深，靠两件事——`used` 防环、`预算` 限总探索步数。
+    预算耗尽会明说「预算耗尽」，与「缺中间片段」区分开：前者是搜索被打断，后者是真缺件。
 
     联想：读 assoc 中 why 以「事件」开头的行，按历史需求与本次需求的词面相似度
     给片段加减分。成功事件抬高排序并可准入，失败事件压低排序但不封禁；
@@ -1047,6 +1051,9 @@ def _chain(pool, need, start, goal, max_len, 联想池=None):
     if 联想池 is None:
         联想池 = _联想池()
     边池 = _边池()
+    硬上限 = None if not max_len else max(1, int(max_len))
+    预算 = int(预算) if 预算 else max(64, len(pool) * 8)
+    计步 = [0]
 
     def 基分(f):
         return _frag_score(need, f)
@@ -1087,11 +1094,14 @@ def _chain(pool, need, start, goal, max_len, 联想池=None):
 
     def dfs(path, cur, used):
         nonlocal best
+        计步[0] += 1
+        if 计步[0] > 预算:   # 打断：不是链太深，而是分叉太多
+            return False
         if cur == goal:
             if not best or len(path) < len(best):
                 best = list(path)
             return True
-        if len(path) >= max_len:
+        if 硬上限 and len(path) >= 硬上限:
             return False
         cands = [f for f in pool if f["fin"] == cur and f["id"] not in used]
         if not cands:
@@ -1110,6 +1120,9 @@ def _chain(pool, need, start, goal, max_len, 联想池=None):
     for e in entries:
         if dfs([e], e["fout"], {e["id"]}):
             return best, ""
+    if 计步[0] > 预算:
+        return None, (f"探索预算耗尽（{计步[0]} 步 > {预算}）：不是链太深，是分叉太多；"
+                      f"可提高预算或缩小候选")
     return None, f"没有从 {start} 到 {goal} 的类型链：缺中间片段，拒绝拼凑"
 
 
@@ -1257,7 +1270,7 @@ def _assemble(chain):
     return "\n".join(lines) + "\n", names
 
 
-def compose(feature, need, goal="str", start="any", max_len=4, allow_unprobed=False,
+def compose(feature, need, goal="str", start="any", max_len=None, allow_unprobed=False,
             asserts=(), expect=0, reps=1, timeout=60, as_json=False, inp="", assoc=True,
             weights=None):
     """需求 → 片段 → 约束组合 → verify-code。不过闸就不输出代码。"""
@@ -1272,11 +1285,11 @@ def compose(feature, need, goal="str", start="any", max_len=4, allow_unprobed=Fa
     pool = [f for f in allf if not feature or feature in (f["feature"] or "")]
     if not pool:
         print("片段库为空（或自检失败的片段已被排除）：先用 frag add 登记"); return 1
-    chain, why = _chain(pool, need, start, goal, max(1, int(max_len)))
+    chain, why = _chain(pool, need, start, goal, max_len)
     via = {}
     if not chain and assoc:
         # 联想：跨域放宽，放开 feature 限制全库按需求找
-        chain, why2 = _chain(allf, need, start, goal, max(1, int(max_len)))
+        chain, why2 = _chain(allf, need, start, goal, max_len)
         if chain:
             for f in chain:
                 if feature and feature not in (f["feature"] or ""):
@@ -1594,7 +1607,8 @@ def main():
     cps = sub.add_parser("compose")
     cps.add_argument("--feature", default=""); cps.add_argument("--need", required=True)
     cps.add_argument("--goal", default="str"); cps.add_argument("--start", default="any")
-    cps.add_argument("--max-len", type=int, default=4)
+    cps.add_argument("--max-len", type=int, default=None,
+                     help="链深上限；不传表示不设上限（靠防环与探索预算兜底）")
     cps.add_argument("--allow-unprobed", action="store_true")
     cps.add_argument("--assert", dest="asserts", action="append", default=[])
     cps.add_argument("--expect", type=int, default=0); cps.add_argument("--reps", type=int, default=1)

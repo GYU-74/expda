@@ -519,7 +519,7 @@ class 场域编程会话:
         except Exception as exc:
             链, 原因 = None, str(exc)
         回路 = {"通": bool(链), "预演链": [f.get("name") for f in (链 or [])],
-                "上限": max_len, "原因": 原因}
+                "上限": max_len if max_len else "不限", "原因": 原因}
         入 = {x["名称"] for x in 闻["内部"]}
         出 = {x["名称"] for x in 闻["外部"] if x.get("名称")}
         交叉 = {"内部数": len(入), "外部数": len(出),
@@ -534,8 +534,9 @@ class 场域编程会话:
                                    "或补一片以它为输出的片段" % 起点})
             else:
                 待问.append({"类": "缺中间件",
-                             "问": "从 %s 到 %s 在 %d 段内接不上；是不是缺了某类中间件？"
-                                   "请说明要经过哪些步骤" % (起点, 目标, max_len)})
+                             "问": "从 %s 到 %s 在 %s 段内接不上；是不是缺了某类中间件？"
+                                   "请说明要经过哪些步骤"
+                                   % (起点, 目标, max_len if max_len else "不限")})
         return {"回路": 回路, "交叉": 交叉, "待问": 待问}
 
     def _切(self, 望, 闻, 问):
@@ -649,7 +650,7 @@ class 场域编程会话:
         return {"总数": len(rows), "前10": rows[:10]}
 
     def 执行(self, 需求, 断言, 输入="", 资料=None, 功能="代码/表格", 目标="str",
-             起点="any", 最长链=4, 联想=True):
+             起点="any", 最长链=None, 联想=True):
         need = str(需求 or "").strip()
         if not need or len(need) > 4000:
             raise ValueError("需求必须为 1–4000 字符")
@@ -658,7 +659,9 @@ class 场域编程会话:
         asserts = [str(x)[:500] for x in 断言]
         input_path = self._输入路径(输入)
         sources = self._资料(资料)
-        max_len = max(1, min(int(最长链), 6))
+        # 不设深度上限：并列候选同时探索，深链不该被段数截断；
+        # 防爆炸靠 _chain 的 used（防环）与探索预算（超了就明说「预算耗尽」）
+        max_len = None if 最长链 is None else max(1, int(最长链))
         with self._lock:
             self.exp.DB = self.db_path
             if self.yishi.状态()["睡"]:

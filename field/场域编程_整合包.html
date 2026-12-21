@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、expbook 上游 35/35。</p><h3>场域编程.py（969 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、expbook 上游 35/35。</p><h3>场域编程.py（972 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -519,7 +519,7 @@ class 场域编程会话:
         except Exception as exc:
             链, 原因 = None, str(exc)
         回路 = {&quot;通&quot;: bool(链), &quot;预演链&quot;: [f.get(&quot;name&quot;) for f in (链 or [])],
-                &quot;上限&quot;: max_len, &quot;原因&quot;: 原因}
+                &quot;上限&quot;: max_len if max_len else &quot;不限&quot;, &quot;原因&quot;: 原因}
         入 = {x[&quot;名称&quot;] for x in 闻[&quot;内部&quot;]}
         出 = {x[&quot;名称&quot;] for x in 闻[&quot;外部&quot;] if x.get(&quot;名称&quot;)}
         交叉 = {&quot;内部数&quot;: len(入), &quot;外部数&quot;: len(出),
@@ -534,8 +534,9 @@ class 场域编程会话:
                                    &quot;或补一片以它为输出的片段&quot; % 起点})
             else:
                 待问.append({&quot;类&quot;: &quot;缺中间件&quot;,
-                             &quot;问&quot;: &quot;从 %s 到 %s 在 %d 段内接不上；是不是缺了某类中间件？&quot;
-                                   &quot;请说明要经过哪些步骤&quot; % (起点, 目标, max_len)})
+                             &quot;问&quot;: &quot;从 %s 到 %s 在 %s 段内接不上；是不是缺了某类中间件？&quot;
+                                   &quot;请说明要经过哪些步骤&quot;
+                                   % (起点, 目标, max_len if max_len else &quot;不限&quot;)})
         return {&quot;回路&quot;: 回路, &quot;交叉&quot;: 交叉, &quot;待问&quot;: 待问}
 
     def _切(self, 望, 闻, 问):
@@ -649,7 +650,7 @@ class 场域编程会话:
         return {&quot;总数&quot;: len(rows), &quot;前10&quot;: rows[:10]}
 
     def 执行(self, 需求, 断言, 输入=&quot;&quot;, 资料=None, 功能=&quot;代码/表格&quot;, 目标=&quot;str&quot;,
-             起点=&quot;any&quot;, 最长链=4, 联想=True):
+             起点=&quot;any&quot;, 最长链=None, 联想=True):
         need = str(需求 or &quot;&quot;).strip()
         if not need or len(need) &gt; 4000:
             raise ValueError(&quot;需求必须为 1–4000 字符&quot;)
@@ -658,7 +659,9 @@ class 场域编程会话:
         asserts = [str(x)[:500] for x in 断言]
         input_path = self._输入路径(输入)
         sources = self._资料(资料)
-        max_len = max(1, min(int(最长链), 6))
+        # 不设深度上限：并列候选同时探索，深链不该被段数截断；
+        # 防爆炸靠 _chain 的 used（防环）与探索预算（超了就明说「预算耗尽」）
+        max_len = None if 最长链 is None else max(1, int(最长链))
         with self._lock:
             self.exp.DB = self.db_path
             if self.yishi.状态()[&quot;睡&quot;]:
@@ -967,7 +970,7 @@ for _名, _成员 in list(vars(场域编程会话).items()):
         continue
     setattr(场域编程会话, _名, _归位(_成员))
 del _名, _成员
-</pre><h3>expbook.py（1707 行）</h3><pre>#!/usr/bin/env python3
+</pre><h3>expbook.py（1721 行）</h3><pre>#!/usr/bin/env python3
 # expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
 # 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
 # 设计给小模型当扩展命令调用，所有子命令支持 --json。
@@ -2006,8 +2009,12 @@ def _frag_sig(f):
     return f&quot;{f[&#x27;fin&#x27;]}-&gt;{f[&#x27;fout&#x27;]}&quot;
 
 
-def _chain(pool, need, start, goal, max_len, 联想池=None):
+def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None):
     &quot;&quot;&quot;按 fin/fout 类型链搜索；走不通就返回 None，绝不硬拼。
+
+    max_len=None 表示**不设深度上限**：并列的候选同时探索，深链不该被段数截断。
+    防爆炸不靠限深，靠两件事——`used` 防环、`预算` 限总探索步数。
+    预算耗尽会明说「预算耗尽」，与「缺中间片段」区分开：前者是搜索被打断，后者是真缺件。
 
     联想：读 assoc 中 why 以「事件」开头的行，按历史需求与本次需求的词面相似度
     给片段加减分。成功事件抬高排序并可准入，失败事件压低排序但不封禁；
@@ -2016,6 +2023,9 @@ def _chain(pool, need, start, goal, max_len, 联想池=None):
     if 联想池 is None:
         联想池 = _联想池()
     边池 = _边池()
+    硬上限 = None if not max_len else max(1, int(max_len))
+    预算 = int(预算) if 预算 else max(64, len(pool) * 8)
+    计步 = [0]
 
     def 基分(f):
         return _frag_score(need, f)
@@ -2056,11 +2066,14 @@ def _chain(pool, need, start, goal, max_len, 联想池=None):
 
     def dfs(path, cur, used):
         nonlocal best
+        计步[0] += 1
+        if 计步[0] &gt; 预算:   # 打断：不是链太深，而是分叉太多
+            return False
         if cur == goal:
             if not best or len(path) &lt; len(best):
                 best = list(path)
             return True
-        if len(path) &gt;= max_len:
+        if 硬上限 and len(path) &gt;= 硬上限:
             return False
         cands = [f for f in pool if f[&quot;fin&quot;] == cur and f[&quot;id&quot;] not in used]
         if not cands:
@@ -2079,6 +2092,9 @@ def _chain(pool, need, start, goal, max_len, 联想池=None):
     for e in entries:
         if dfs([e], e[&quot;fout&quot;], {e[&quot;id&quot;]}):
             return best, &quot;&quot;
+    if 计步[0] &gt; 预算:
+        return None, (f&quot;探索预算耗尽（{计步[0]} 步 &gt; {预算}）：不是链太深，是分叉太多；&quot;
+                      f&quot;可提高预算或缩小候选&quot;)
     return None, f&quot;没有从 {start} 到 {goal} 的类型链：缺中间片段，拒绝拼凑&quot;
 
 
@@ -2226,7 +2242,7 @@ def _assemble(chain):
     return &quot;\n&quot;.join(lines) + &quot;\n&quot;, names
 
 
-def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=4, allow_unprobed=False,
+def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=None, allow_unprobed=False,
             asserts=(), expect=0, reps=1, timeout=60, as_json=False, inp=&quot;&quot;, assoc=True,
             weights=None):
     &quot;&quot;&quot;需求 → 片段 → 约束组合 → verify-code。不过闸就不输出代码。&quot;&quot;&quot;
@@ -2241,11 +2257,11 @@ def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=
     pool = [f for f in allf if not feature or feature in (f[&quot;feature&quot;] or &quot;&quot;)]
     if not pool:
         print(&quot;片段库为空（或自检失败的片段已被排除）：先用 frag add 登记&quot;); return 1
-    chain, why = _chain(pool, need, start, goal, max(1, int(max_len)))
+    chain, why = _chain(pool, need, start, goal, max_len)
     via = {}
     if not chain and assoc:
         # 联想：跨域放宽，放开 feature 限制全库按需求找
-        chain, why2 = _chain(allf, need, start, goal, max(1, int(max_len)))
+        chain, why2 = _chain(allf, need, start, goal, max_len)
         if chain:
             for f in chain:
                 if feature and feature not in (f[&quot;feature&quot;] or &quot;&quot;):
@@ -2563,7 +2579,8 @@ def main():
     cps = sub.add_parser(&quot;compose&quot;)
     cps.add_argument(&quot;--feature&quot;, default=&quot;&quot;); cps.add_argument(&quot;--need&quot;, required=True)
     cps.add_argument(&quot;--goal&quot;, default=&quot;str&quot;); cps.add_argument(&quot;--start&quot;, default=&quot;any&quot;)
-    cps.add_argument(&quot;--max-len&quot;, type=int, default=4)
+    cps.add_argument(&quot;--max-len&quot;, type=int, default=None,
+                     help=&quot;链深上限；不传表示不设上限（靠防环与探索预算兜底）&quot;)
     cps.add_argument(&quot;--allow-unprobed&quot;, action=&quot;store_true&quot;)
     cps.add_argument(&quot;--assert&quot;, dest=&quot;asserts&quot;, action=&quot;append&quot;, default=[])
     cps.add_argument(&quot;--expect&quot;, type=int, default=0); cps.add_argument(&quot;--reps&quot;, type=int, default=1)
@@ -4840,6 +4857,76 @@ AH3 首跑未过，原因是断言用 `时间` 字段做「是否被重写」的
 | expbook / 一式复核 / 一式两文件 SHA256 | 35/35、复核全过、`09f9a8c4c1c6` / `057c2dd587f0` 未变（D8 内复核） |
 
 `场域编程.py` 本版零改动，一式两文件 SHA256 不变。未验证：Windows 实机、冻结包。
+</pre><h3>判据_场域链不设上限.md</h3><pre># 判据 AV：链不设深度上限，靠防环与预算
+
+## 一、要求
+
+链路搜索是**并列的**：多个候选同时探索，深链不该被段数硬截断。
+行动中可能**突然被打断**，但那应该是「预算耗尽」这类可观测的中断，
+不是「超过 4 段就判死」的静态上限。**输出仍必须是一条按顺序首尾相接的线性链。**
+
+所以改三处：
+
+| 位置 | 原来 | 现在 |
+|---|---|---|
+| `_chain` 参数 | `max_len`（必填，超了就 `return False`） | `max_len=None`（不设上限） |
+| `_chain` 终止 | 只有深度上限 | `used` 防环 + `预算` 限总探索步数 |
+| `compose` / `执行` 默认 | `max_len=4` / `最长链=4`，且 `min(...,6)` | `None`（不限） |
+
+## 二、预注册判据（8 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| AV1 | 8 段链不被截断 | 构造 str→t1→…→t8 的 8 段链，`_chain` 返回 8 段（旧上限 6 会断） |
+| AV2 | 20 段链完整 | 同上构造 20 段，返回 20 段 |
+| AV3 | 预算可打断且明说 | 分叉极多的小预算下返回 None，原因含「预算」而非「缺中间片段」 |
+| AV4 | 输出按顺序首尾相接 | 返回链逐段 `fin[i+1] == fout[i]`，且首段 `fin == start`、末段 `fout == goal` |
+| AV5 | 有环不死循环 | 池中含 a→b→a 的环，调用能返回（有解则给链，无解则报缺件），不挂死 |
+| AV6 | 显式上限仍生效 | `最长链=3` 时 `_问.回路.上限 == 3`，且不返回超过 3 段的链 |
+| AV7 | 默认不限 | `执行()` 默认时 `_问.回路.上限 == &quot;不限&quot;` |
+| AV8 | 不回归 | 十三套既有判据全过 |
+
+## 三、边界
+
+1. **「不设上限」不等于「不设防」**：`used` 防环，`预算 = max(64, 池大小×8)` 防分叉爆炸。
+   预算耗尽与缺件的措辞**必须不同**——前者是搜索被打断，后者是真缺件，混了就会误导人。
+2. 预算目前由池大小推出，**未标定**。它只决定「探索多久」，不参与选链排序，
+   所以不影响结果正确性，只影响极端情况能否探到底。
+3. AV6 保留显式上限：调用方想限深仍然能限，只是**默认不再限**。
+
+## 四、实测回执
+
+8/8 全过：
+
+| 编号 | 实测 |
+|---|---|
+| AV1 | 8 段链完整返回，`首尾 (str, end)`，逐段相接 |
+| AV2 | 20 段链完整返回 |
+| AV3 | 6×6 分叉、预算 50 → 「**探索预算耗尽（79 步 &gt; 50）**：不是链太深，是分叉太多」，与「缺中间片段」措辞不同 |
+| AV4 | 预演链 == 实际链，4 段逐段 `fout == fin` |
+| AV5 | 池内含 `a→b→a` 环，10 秒守护下正常返回 2 段 `[A 转接, C 转接]`，不死循环 |
+| AV6 | 显式 `最长链=3` → `回路.上限 == 3`，未返回超 3 段的链 |
+| AV7 | 默认 `回路.上限 == &quot;不限&quot;`，实际 4 段 |
+| AV8 | `compose.__defaults__` 中 `max_len` 为 `None` |
+
+全量回归：证据 31、回归 16、口径 9、锚 9、锚接入 6、官方交叉 4、分权 6、
+权重分层 6、检索框架层 4、判定链 7、分层排序 6、守卫 19、四诊 9、上游 35，**全过**。
+
+### 三次断言/构造写错（产品未因此改动）
+
+1. `联想池` 参数传了 `[]`，而它要的是 dict → `AttributeError: &#x27;list&#x27; object has no attribute &#x27;get&#x27;`。
+2. AV3/AV5 首版构造的片段与查询**零字面交集**，`usable` 在第一步就把候选全过滤了，
+   于是「预算没超」「环没走到」。这暴露一条事实：**零交集的片段连进 DFS 的资格都没有**，
+   要测预算和防环，必须先让候选可用。修的是构造文本，不是产品。
+3. AV5 改了池却没改查询文本（`&quot;开头&quot;` 仍是旧值），于是一直零交集。
+
+### 代价与边界
+
+1. **默认不限会让宽分叉更慢**：以前 4 段就砍，现在靠预算兜底。预算 `max(64, 池大小×8)`
+   **未标定**，它只决定「探索多久算被打断」，不参与选链排序，所以不影响结果正确性。
+2. **预算耗尽 ≠ 缺件**，两者措辞已分开。但调用方若只看 `通/不通` 二值，会分不清这两种情况——
+   `回路.原因` 里才有区别，界面上应把 `原因` 一并展示。
+3. 快捷键 `--max-len` 仍保留，默认从 `4` 改为 `None`；显式传值行为不变。
 </pre><h3>判据_场域锚接入.md</h3><pre># 判据 AM：锚接入决策（写入、定档、缓存）
 
 ## 一、先修正 AL 的适用域

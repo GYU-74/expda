@@ -629,19 +629,42 @@ def 证据_批量(行):
 
 
 
-def 证据_列表(结论=None, 上限=200):
+def 证据_列表(结论=None, 上限=200, 区=None, 权限=None, 证据态=None):
+    """读证据边，支持分层分权过滤；全部过滤参数可选，缺省全量（行为与旧版一致）。
+
+    区：按 区碎片 分层（知识/记忆/工作）；权限：LOCAL/INTERNAL/REDACTED；
+    证据态：UNRESOLVED/REPORTED/FILED/FULL_RECONCILED。三者可叠加。
+    """
     c = db()
     _证据表(c)
     列 = "结论,碎片,权重,区结论,区碎片,来源,时间,证据态,锚,权限"
+    where, 参 = [], []
     if 结论:
-        rows = c.execute("SELECT %s FROM 证据边 WHERE 结论=? ORDER BY abs(权重) DESC"
-                         % 列, (结论,)).fetchall()
-    else:
-        rows = c.execute("SELECT %s FROM 证据边 ORDER BY 时间 DESC" % 列).fetchall()
+        where.append("结论=?")
+        参.append(结论)
+    if 区:
+        where.append("区碎片=?")
+        参.append(区)
+    if 权限:
+        where.append("权限=?")
+        参.append(权限)
+    if 证据态:
+        where.append("证据态=?")
+        参.append(证据态)
+    sql = "SELECT %s FROM 证据边" % 列
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY abs(权重) DESC" if 结论 else " ORDER BY 时间 DESC"
+    rows = c.execute(sql, 参).fetchall()
     c.close()
     return [dict(结论=r[0], 碎片=r[1], 权重=r[2], 区结论=r[3], 区碎片=r[4],
                  来源=r[5], 时间=r[6], 证据态=r[7], 锚=r[8], 权限=r[9])
             for r in rows][:上限]
+
+
+def 证据_外发(结论=None, 上限=200):
+    """外发视图：只放行 REDACTED 边。REDACTED 不是更高权限，是唯一允许外发的标记。"""
+    return 证据_列表(结论, 上限, 权限="REDACTED")
 
 
 def 证据_未锚数():

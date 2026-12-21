@@ -43,7 +43,7 @@ MIN_SCORE = float(_env_ms) if _env_ms else None
 # 长期记忆衰减时钟（轮次）。由场域在每次组合前设置；独立运行 expbook 时为 0。
 衰减时钟 = 0
 # 关联边对排序的贡献权重（预注册，未标定）
-扩散权重 = 0.5
+扩散权重 = 1.0
 
 # ---------- 特点提炼 ----------
 def fp(msg):
@@ -646,11 +646,16 @@ def _chain(pool, need, start, goal, max_len, 联想池=None):
         return _联想分(need, f["id"], 联想池)
 
     def 扩分(f):
-        """邻域强度：与越多片段稳定共现，越容易被想起。"""
-        return 扩散权重 * float(边池.get(f["id"], 0.0))
+        """邻域强度：按基分量级归一，邻/(1+邻) 饱和，避免共现无限压过字面。"""
+        邻 = float(边池.get(f["id"], 0.0))
+        if 邻 <= 0.0:
+            return 0.0
+        return 扩散权重 * 平均基 * 邻 / (1.0 + 邻)
 
     基表 = {f["id"]: 基分(f) for f in pool}
     最高基 = max(基表.values()) if 基表 else 0.0
+    正基 = [v for v in 基表.values() if v > 0]
+    平均基 = (sum(正基) / len(正基)) if 正基 else 1.0
 
     def 总(f):
         """联想与扩散只在字面接近时仲裁：与最高字面分差超过带宽就不参与。"""
@@ -679,7 +684,12 @@ def _chain(pool, need, start, goal, max_len, 联想池=None):
             return True
         if len(path) >= max_len:
             return False
-        cands = [f for f in pool if f["fin"] == cur and f["id"] not in used and usable(f)]
+        cands = [f for f in pool if f["fin"] == cur and f["id"] not in used]
+        if not cands:
+            return False
+        # 结构缺口：该槽位只有唯一填充者时，不因字面零交集而判死（元片段必需）
+        唯一 = len(cands) == 1
+        cands = [f for f in cands if 唯一 or usable(f)]
         cands.sort(key=lambda f: -总(f))
         for f in cands:
             used.add(f["id"]); path.append(f)

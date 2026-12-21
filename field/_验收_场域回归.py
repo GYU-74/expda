@@ -82,12 +82,34 @@ def main():
                "def 旁(x):\n    return str(x)\n", probe="{'m':1}")
     名4 = {f["name"]: f["id"] for f in E.frag()}
     前4, _ = E._chain(E.frag(), "逐行取最大值", "str", "dict", 4)
-    E.edge_add(名4["候选甲"], 名4["旁支"], 4.5)
+    E.edge_add(名4["候选甲"], 名4["旁支"], 1.0)
     后4, _ = E._chain(E.frag(), "逐行取最大值", "str", "dict", 4)
     甲前 = any(f["name"] == "候选甲" for f in (前4 or []))
     甲后 = any(f["name"] == "候选甲" for f in (后4 or []))
-    check("AA4", "邻域强度在字面接近时参与仲裁（边权 4.5 时由乙翻到甲）",
+    check("AA4", "邻域强度在字面接近时参与仲裁（边权 1.0 即由乙翻到甲）",
           (not 甲前) and 甲后, {"加边前选甲": 甲前, "加边后选甲": 甲后})
+
+    # AB：准入放宽与扩散标度
+    d5 = tempfile.mkdtemp(prefix="rg_ab_")
+    E.DB = os.path.join(d5, "e.db"); E.db()
+    E.frag_add("代码/表格", "读文本Y", "读取文本", "str", "list[str]",
+               "def 读文本Y(v):\n    return [x for x in v.splitlines() if x.strip()]\n",
+               source="Path(sys.argv[1]).read_text(encoding='utf-8')", probe="'1'")
+    E.frag_add("代码/表格", "候选甲", "逐行取最大", "list[str]", "dict",
+               "def 甲(x):\n    return {'m': 1}\n", probe="['1']")
+    E.frag_add("代码/表格", "候选乙", "逐行取最大值", "list[str]", "dict",
+               "def 乙(x):\n    return {'m': 2}\n", probe="['1']")
+    E.frag_add("代码/表格", "输出文本", "结果转文本", "dict", "str",
+               "def 丙(x):\n    return str(x)\n", probe="{'m':1}")
+    ch1, _ = E._chain(E.frag(), "逐行取最大值", "str", "str", 4)
+    check("AB1", "零字面交集的唯一填充者（输出文本）可进链",
+          ch1 is not None and any(f["name"] == "输出文本" for f in ch1),
+          {"链": [f["name"] for f in ch1] if ch1 else None})
+    ch2, why2 = E._chain(E.frag(), "zzzz qqqq", "str", "dict", 4)
+    check("AB2", "同槽位多候选且全零交集时不放宽", ch2 is None,
+          {"原因": (why2 or "")[:24]})
+    ch3, _ = E._chain(E.frag(), "逐行取最大值", "str", "float", 4)
+    check("AB6", "终点类型无片段可填时仍拒绝", ch3 is None)
 
     E.DB = sA.db_path
     结 = sA.state["结晶"]

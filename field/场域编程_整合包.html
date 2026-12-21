@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、expbook 上游 35/35。</p><h3>场域编程.py（788 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、expbook 上游 35/35。</p><h3>场域编程.py（809 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -183,6 +183,27 @@ class 场域编程会话:
         败 = sum(-float(r[&quot;权重&quot;]) for r in 权威
                  if str(r[&quot;来源&quot;]).startswith(&quot;迁移:题和-&quot;) and float(r[&quot;权重&quot;]) &lt; 0)
         return round(max(0.2, min(2.0, 1.0 + 0.1 * 成 - 0.2 * 败)), 3)
+
+    def _分层片段(self, 阈值=1.5):
+        &quot;&quot;&quot;CAD 式 LOD：权重低的只拿框架，权重 ≥ 阈值才补渲染层（完整 code）。
+
+        框架层足够检索与组链；渲染层只对证据够强的片段展开，读取精细度与权重挂钩。
+        &quot;&quot;&quot;
+        架 = self.exp.frag(含码=False)
+        权 = {f[&quot;id&quot;]: self._聚合权(f[&quot;id&quot;]) for f in 架}
+        要渲染 = [fid for fid, w in 权.items() if w &gt;= float(阈值)]
+        码 = self.exp.frag_码(要渲染)
+        out = []
+        for f in 架:
+            fid = f[&quot;id&quot;]
+            渲 = fid in 码
+            d = dict(f)
+            d[&quot;片段权&quot;] = 权[fid]
+            d[&quot;渲染层&quot;] = 渲
+            if 渲:
+                d[&quot;code&quot;] = 码[fid]
+            out.append(d)
+        return out
 
     def _load_state(self):
         if os.path.isfile(self.state_path):
@@ -786,7 +807,7 @@ class 场域编程会话:
                     &quot;策略账数&quot;: len(self.state[&quot;策略账&quot;]),
                     &quot;策略账&quot;: self.state[&quot;策略账&quot;][-10:],
                     &quot;成品目录&quot;: &quot;场域编程/compose_out&quot;}
-</pre><h3>expbook.py（1591 行）</h3><pre>#!/usr/bin/env python3
+</pre><h3>expbook.py（1616 行）</h3><pre>#!/usr/bin/env python3
 # expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
 # 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
 # 设计给小模型当扩展命令调用，所有子命令支持 --json。
@@ -1312,13 +1333,38 @@ def verify_code(feature, claim, path, asserts, expect=0, reps=1, timeout=60,
 
 
 # ---------- 组策略箱：片段库 + 约束组合（产物仍须过 verify_code） ----------
-def frag():
+def frag(含码=True):
+    &quot;&quot;&quot;列片段。含码=False 只给框架层（code 置空），权重低的读取不必带渲染层。&quot;&quot;&quot;
     c = db()
-    rows = c.execute(&quot;SELECT id,feature,name,need,fin,fout,source,code,sha,probed &quot;
-                     &quot;FROM frag ORDER BY feature,name&quot;).fetchall()
+    if 含码:
+        rows = c.execute(&quot;SELECT id,feature,name,need,fin,fout,source,code,sha,probed &quot;
+                         &quot;FROM frag ORDER BY feature,name&quot;).fetchall()
+        keys = &quot;id feature name need fin fout source code sha probed&quot;.split()
+        out = [dict(zip(keys, r)) for r in rows]
+    else:
+        # 框架层：只取类型轮廓，不读 code（CAD 式 LOD，权重低了不拿渲染层）
+        rows = c.execute(&quot;SELECT id,feature,name,need,fin,fout,source,sha,probed &quot;
+                         &quot;FROM frag ORDER BY feature,name&quot;).fetchall()
+        keys = &quot;id feature name need fin fout source sha probed&quot;.split()
+        out = []
+        for r in rows:
+            d = dict(zip(keys, r))
+            d[&quot;code&quot;] = &quot;&quot;
+            out.append(d)
     c.close()
-    keys = &quot;id feature name need fin fout source code sha probed&quot;.split()
-    return [dict(zip(keys, r)) for r in rows]
+    return out
+
+
+def frag_码(ids):
+    &quot;&quot;&quot;渲染层：按 id 取完整 code。ids 为空返回 {}，未上链的片段不必调用。&quot;&quot;&quot;
+    ids = [i for i in (ids or []) if i]
+    if not ids:
+        return {}
+    c = db()
+    占位 = &quot;,&quot;.join(&quot;?&quot; * len(ids))
+    rows = c.execute(&quot;SELECT id,code FROM frag WHERE id IN (%s)&quot; % 占位, ids).fetchall()
+    c.close()
+    return {i: code for i, code in rows}
 
 
 def _frag_tree(code):
@@ -3524,6 +3570,60 @@ AN1 首跑未过，解出 `x=1, h=131074`——我把载荷前 2 字节的块数
 
 未执行 Windows 实机、Qt 页面与冻结包；本回执不覆盖这些范围。
 
+</pre><h3>判据_场域权重分层读取.md</h3><pre># 判据 AP：权重分层读取（CAD 式 LOD）
+
+## 一、由来
+
+分子像的并列层是**存储分层**（底景只存一次、动面只存改动块），不是按权重取渲染精度。
+但 CAD 的类比点中了一个真缺口：`frag()` 每次 `SELECT ... code ...` 把所有片段的完整代码读出，
+**权重只影响排序，不影响读取的精细度**。
+
+本轮按 CAD 分层模式立 LOD：**权重低的只拿框架，权重够了才拿渲染层**。
+
+## 二、两层定义
+
+| 层 | 字段 | 能做什么 |
+|---|---|---|
+| 框架层 | `id/feature/name/need/fin/fout/source/sha/probed`（`code` 置空） | 检索、算相关度、组类型链（`_chain` 只用 fin/fout/source） |
+| 渲染层 | 框架层 + 完整 `code` | 组装、自检、落盘 |
+
+规则：默认只读框架层；**权重 ≥ 阈值（预注册 1.5）的片段才补渲染层**。
+权重由 `_聚合权(fid)` 给，读取精细度与证据强度挂钩。
+
+## 三、预注册判据
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| AP1 | 框架层无 code 但轮廓齐 | `frag(含码=False)` 每片 `code==&quot;&quot;`，且 name/fin/fout/source 齐全 |
+| AP2 | 渲染层按 id 取回 | `frag_码([id])` 取回的 code 与全量 `frag()` 中该 id 的 code 逐字一致 |
+| AP3 | 低权只给框架 | `_分层片段` 中权重 &lt; 1.5 的片段 `code==&quot;&quot;`、`渲染层=False` |
+| AP4 | 高权给渲染 | 把片段权推到 ≥1.5 后，该片段 `code` 非空且 = `frag_码` 的值、`渲染层=True` |
+| AP5 | 框架足够组链 | 用 `frag(含码=False)` 作 pool 跑 `_chain`，结果与全量 `frag()` 完全一致 |
+| AP6 | 不回归 | `frag()` 缺省仍带码；证据/回归/口径/锚/锚接入/官方交叉/分权全过 |
+
+## 四、边界（预注册）
+
+1. 本轮**不改 compose 主流程**：`frag()` 缺省 `含码=True`，旧路径一行不动；LOD 是新增读取面。
+2. 阈值 1.5 是**预注册未标定**的值（= 成功 5 次的权重），不是调出来的最优解。
+3. 权重低不等于片段无用——框架层照样能组链，只是不展开代码；上链后要 code 走 `frag_码` 按需取。
+
+## 五、实测回执
+
+| 编号 | 结果 | 实测 |
+|---|---|---|
+| AP1 | 通过 | 框架层 5 片 `code` 全空，name/fin/fout 齐全 |
+| AP2 | 通过 | `frag_码` 取回 2 片与全量逐字一致，空 ids 返回 `{}` |
+| AP3 | 通过 | 低权 5 片全部 `code=&quot;&quot;`、`渲染层=False`（权分布 1.0/1.1） |
+| AP4 | 通过 | 写 `+30` 后权 `2.0`，`渲染层=True`，code 175 字符 = `frag_码` 值 |
+| AP5 | 通过 | 框架层组链 `[读文本, 拆列, 统计行列, 输出JSON]` 与全量 pool 完全一致 |
+| AP6 | 通过 | `frag()` 缺省 5 片全带码，旧路径未动 |
+
+合计 **6/6**。全量回归：证据 31/31、回归 16/16、口径 9/9、锚接入 6/6、分权读取 6/6、上游 35/35。
+
+### 一句话
+
+**读取精细度终于和证据强度挂钩了**：权重低的只拿框架（够组链），
+权重够了才补渲染层（完整 code）。不再是一打开就把所有片段的代码全读出来。
 </pre><h3>判据_场域睡窗.md</h3><pre># 判据：场域编程 × 一式睡窗（先于第二版代码，2026-12-21）
 
 目标：把场域编程的真实工作验证接入一式 `S → 睡窗 → 复位`，复位时自动形成可回查的经验归纳。

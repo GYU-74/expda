@@ -184,6 +184,27 @@ class 场域编程会话:
                  if str(r["来源"]).startswith("迁移:题和-") and float(r["权重"]) < 0)
         return round(max(0.2, min(2.0, 1.0 + 0.1 * 成 - 0.2 * 败)), 3)
 
+    def _分层片段(self, 阈值=1.5):
+        """CAD 式 LOD：权重低的只拿框架，权重 ≥ 阈值才补渲染层（完整 code）。
+
+        框架层足够检索与组链；渲染层只对证据够强的片段展开，读取精细度与权重挂钩。
+        """
+        架 = self.exp.frag(含码=False)
+        权 = {f["id"]: self._聚合权(f["id"]) for f in 架}
+        要渲染 = [fid for fid, w in 权.items() if w >= float(阈值)]
+        码 = self.exp.frag_码(要渲染)
+        out = []
+        for f in 架:
+            fid = f["id"]
+            渲 = fid in 码
+            d = dict(f)
+            d["片段权"] = 权[fid]
+            d["渲染层"] = 渲
+            if 渲:
+                d["code"] = 码[fid]
+            out.append(d)
+        return out
+
     def _load_state(self):
         if os.path.isfile(self.state_path):
             with open(self.state_path, encoding="utf-8") as f:

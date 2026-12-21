@@ -524,13 +524,38 @@ def verify_code(feature, claim, path, asserts, expect=0, reps=1, timeout=60,
 
 
 # ---------- 组策略箱：片段库 + 约束组合（产物仍须过 verify_code） ----------
-def frag():
+def frag(含码=True):
+    """列片段。含码=False 只给框架层（code 置空），权重低的读取不必带渲染层。"""
     c = db()
-    rows = c.execute("SELECT id,feature,name,need,fin,fout,source,code,sha,probed "
-                     "FROM frag ORDER BY feature,name").fetchall()
+    if 含码:
+        rows = c.execute("SELECT id,feature,name,need,fin,fout,source,code,sha,probed "
+                         "FROM frag ORDER BY feature,name").fetchall()
+        keys = "id feature name need fin fout source code sha probed".split()
+        out = [dict(zip(keys, r)) for r in rows]
+    else:
+        # 框架层：只取类型轮廓，不读 code（CAD 式 LOD，权重低了不拿渲染层）
+        rows = c.execute("SELECT id,feature,name,need,fin,fout,source,sha,probed "
+                         "FROM frag ORDER BY feature,name").fetchall()
+        keys = "id feature name need fin fout source sha probed".split()
+        out = []
+        for r in rows:
+            d = dict(zip(keys, r))
+            d["code"] = ""
+            out.append(d)
     c.close()
-    keys = "id feature name need fin fout source code sha probed".split()
-    return [dict(zip(keys, r)) for r in rows]
+    return out
+
+
+def frag_码(ids):
+    """渲染层：按 id 取完整 code。ids 为空返回 {}，未上链的片段不必调用。"""
+    ids = [i for i in (ids or []) if i]
+    if not ids:
+        return {}
+    c = db()
+    占位 = ",".join("?" * len(ids))
+    rows = c.execute("SELECT id,code FROM frag WHERE id IN (%s)" % 占位, ids).fetchall()
+    c.close()
+    return {i: code for i, code in rows}
 
 
 def _frag_tree(code):

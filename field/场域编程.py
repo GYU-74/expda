@@ -141,19 +141,20 @@ class 场域编程会话:
                 continue
             if 正 > 0:
                 行.append(("片段:%s" % fid, "情境:%s" % 功能, float(正),
-                          "知识", "记忆", "迁移:题和+"))
+                          "知识", "记忆", "迁移:题和+", None, "FILED"))
             if 负 > 0:
                 行.append(("片段:%s" % fid, "情境:%s" % 功能, -float(负),
-                          "知识", "记忆", "迁移:题和-"))
+                          "知识", "记忆", "迁移:题和-", None, "FILED"))
             快照[题] = [正, 负]
         事件表 = self.state.get("工作事件") or []
         起 = int(游.get("工作", 0))
         if 起 > len(事件表):   # 列表被截断过，从头重迁，靠覆盖幂等吸收
             起 = 0
         for ev in 事件表[起:]:
-            权 = 1.0 if ev.get("结果") == "已验证" else -0.2
+            验证过 = ev.get("结果") == "已验证"
             行.append(("片段:%s" % ev.get("片段", ""), "事件:%s" % ev.get("时间", 0),
-                      权, "知识", "工作", "迁移:工作事件"))
+                      1.0 if 验证过 else -0.2, "知识", "工作", "迁移:工作事件",
+                      None, "FILED" if 验证过 else "REPORTED"))
         游["工作"] = len(事件表)
         n = self.exp.证据_批量(行)
         n += self.exp.证据_迁移_联想()
@@ -165,12 +166,14 @@ class 场域编程会话:
     def _聚合权(self, fid):
         """从证据边聚合片段权：1.0 + 0.1×成功 − 0.2×失败，clamp 0.2–2.0。
 
-        只用「题和」这一路（权威计数），工作事件与联想只作明细，避免同一件事重复计。
+        两道闸：来源只认「题和」这一路（权威计数），证据态只认 FILED/FULL_RECONCILED。
+        自报（REPORTED）与未核（UNRESOLVED）只作明细，防止「报了就算通过」。
         """
         边 = self.exp.证据_列表("片段:%s" % fid, 上限=500)
-        成 = sum(float(r["权重"]) for r in 边
+        权威 = [r for r in 边 if r.get("证据态") in self.exp.证据态权威]
+        成 = sum(float(r["权重"]) for r in 权威
                  if str(r["来源"]).startswith("迁移:题和+") and float(r["权重"]) > 0)
-        败 = sum(-float(r["权重"]) for r in 边
+        败 = sum(-float(r["权重"]) for r in 权威
                  if str(r["来源"]).startswith("迁移:题和-") and float(r["权重"]) < 0)
         return round(max(0.2, min(2.0, 1.0 + 0.1 * 成 - 0.2 * 败)), 3)
 
@@ -757,6 +760,7 @@ class 场域编程会话:
                     "结晶": self.state.get("结晶", {}),
                     "关联边": sum(1 for _ in self.exp._边池().items()),
                     "证据边": self.exp.证据_数(),
+                    "未锚边": self.exp.证据_未锚数(),
                     "权": dict(self.state["权"]), "备忘": self.state["最近备忘"],
                     "动作": self.state["动作"][-20:],
                     "睡窗": self.yishi.状态(), "工作事件数": len(self.state["工作事件"]),

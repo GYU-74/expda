@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 12/12、口径 9/9、expbook 上游 35/35。</p><h3>场域编程.py（777 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 12/12、口径 9/9、expbook 上游 35/35。</p><h3>场域编程.py（781 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -141,19 +141,20 @@ class 场域编程会话:
                 continue
             if 正 &gt; 0:
                 行.append((&quot;片段:%s&quot; % fid, &quot;情境:%s&quot; % 功能, float(正),
-                          &quot;知识&quot;, &quot;记忆&quot;, &quot;迁移:题和+&quot;))
+                          &quot;知识&quot;, &quot;记忆&quot;, &quot;迁移:题和+&quot;, None, &quot;FILED&quot;))
             if 负 &gt; 0:
                 行.append((&quot;片段:%s&quot; % fid, &quot;情境:%s&quot; % 功能, -float(负),
-                          &quot;知识&quot;, &quot;记忆&quot;, &quot;迁移:题和-&quot;))
+                          &quot;知识&quot;, &quot;记忆&quot;, &quot;迁移:题和-&quot;, None, &quot;FILED&quot;))
             快照[题] = [正, 负]
         事件表 = self.state.get(&quot;工作事件&quot;) or []
         起 = int(游.get(&quot;工作&quot;, 0))
         if 起 &gt; len(事件表):   # 列表被截断过，从头重迁，靠覆盖幂等吸收
             起 = 0
         for ev in 事件表[起:]:
-            权 = 1.0 if ev.get(&quot;结果&quot;) == &quot;已验证&quot; else -0.2
+            验证过 = ev.get(&quot;结果&quot;) == &quot;已验证&quot;
             行.append((&quot;片段:%s&quot; % ev.get(&quot;片段&quot;, &quot;&quot;), &quot;事件:%s&quot; % ev.get(&quot;时间&quot;, 0),
-                      权, &quot;知识&quot;, &quot;工作&quot;, &quot;迁移:工作事件&quot;))
+                      1.0 if 验证过 else -0.2, &quot;知识&quot;, &quot;工作&quot;, &quot;迁移:工作事件&quot;,
+                      None, &quot;FILED&quot; if 验证过 else &quot;REPORTED&quot;))
         游[&quot;工作&quot;] = len(事件表)
         n = self.exp.证据_批量(行)
         n += self.exp.证据_迁移_联想()
@@ -165,12 +166,14 @@ class 场域编程会话:
     def _聚合权(self, fid):
         &quot;&quot;&quot;从证据边聚合片段权：1.0 + 0.1×成功 − 0.2×失败，clamp 0.2–2.0。
 
-        只用「题和」这一路（权威计数），工作事件与联想只作明细，避免同一件事重复计。
+        两道闸：来源只认「题和」这一路（权威计数），证据态只认 FILED/FULL_RECONCILED。
+        自报（REPORTED）与未核（UNRESOLVED）只作明细，防止「报了就算通过」。
         &quot;&quot;&quot;
         边 = self.exp.证据_列表(&quot;片段:%s&quot; % fid, 上限=500)
-        成 = sum(float(r[&quot;权重&quot;]) for r in 边
+        权威 = [r for r in 边 if r.get(&quot;证据态&quot;) in self.exp.证据态权威]
+        成 = sum(float(r[&quot;权重&quot;]) for r in 权威
                  if str(r[&quot;来源&quot;]).startswith(&quot;迁移:题和+&quot;) and float(r[&quot;权重&quot;]) &gt; 0)
-        败 = sum(-float(r[&quot;权重&quot;]) for r in 边
+        败 = sum(-float(r[&quot;权重&quot;]) for r in 权威
                  if str(r[&quot;来源&quot;]).startswith(&quot;迁移:题和-&quot;) and float(r[&quot;权重&quot;]) &lt; 0)
         return round(max(0.2, min(2.0, 1.0 + 0.1 * 成 - 0.2 * 败)), 3)
 
@@ -757,6 +760,7 @@ class 场域编程会话:
                     &quot;结晶&quot;: self.state.get(&quot;结晶&quot;, {}),
                     &quot;关联边&quot;: sum(1 for _ in self.exp._边池().items()),
                     &quot;证据边&quot;: self.exp.证据_数(),
+                    &quot;未锚边&quot;: self.exp.证据_未锚数(),
                     &quot;权&quot;: dict(self.state[&quot;权&quot;]), &quot;备忘&quot;: self.state[&quot;最近备忘&quot;],
                     &quot;动作&quot;: self.state[&quot;动作&quot;][-20:],
                     &quot;睡窗&quot;: self.yishi.状态(), &quot;工作事件数&quot;: len(self.state[&quot;工作事件&quot;]),
@@ -775,7 +779,7 @@ class 场域编程会话:
                     &quot;策略账数&quot;: len(self.state[&quot;策略账&quot;]),
                     &quot;策略账&quot;: self.state[&quot;策略账&quot;][-10:],
                     &quot;成品目录&quot;: &quot;场域编程/compose_out&quot;}
-</pre><h3>expbook.py（1415 行）</h3><pre>#!/usr/bin/env python3
+</pre><h3>expbook.py（1449 行）</h3><pre>#!/usr/bin/env python3
 # expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
 # 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
 # 设计给小模型当扩展命令调用，所有子命令支持 --json。
@@ -1337,34 +1341,52 @@ def _frag_imports(code):
 def _证据表(c):
     c.execute(&quot;CREATE TABLE IF NOT EXISTS 证据边(id TEXT PRIMARY KEY,结论 TEXT NOT NULL,&quot;
               &quot;碎片 TEXT NOT NULL,权重 REAL NOT NULL,区结论 TEXT NOT NULL,&quot;
-              &quot;区碎片 TEXT NOT NULL,来源 TEXT DEFAULT &#x27;&#x27;,时间 INTEGER DEFAULT 0)&quot;)
+              &quot;区碎片 TEXT NOT NULL,来源 TEXT DEFAULT &#x27;&#x27;,时间 INTEGER DEFAULT 0,&quot;
+              &quot;证据态 TEXT DEFAULT &#x27;UNRESOLVED&#x27;,锚 TEXT DEFAULT &#x27;&#x27;,&quot;
+              &quot;权限 TEXT DEFAULT &#x27;LOCAL&#x27;)&quot;)
     # 增量迁移靠反连接问「这条源行是否已有一条一致的边」，没索引就退化成全表扫
     c.execute(&quot;CREATE UNIQUE INDEX IF NOT EXISTS ix_证据_键 ON 证据边(结论,碎片)&quot;)
     c.execute(&quot;CREATE INDEX IF NOT EXISTS ix_证据_结论 ON 证据边(结论)&quot;)
+    for 列, 定义 in ((&quot;证据态&quot;, &quot;TEXT DEFAULT &#x27;UNRESOLVED&#x27;&quot;), (&quot;锚&quot;, &quot;TEXT DEFAULT &#x27;&#x27;&quot;),
+                     (&quot;权限&quot;, &quot;TEXT DEFAULT &#x27;LOCAL&#x27;&quot;)):
+        try:  # 旧库补列：家档三轴后加，旧行一律视为未核/未锚/本地
+            c.execute(&quot;ALTER TABLE 证据边 ADD COLUMN %s %s&quot; % (列, 定义))
+        except sqlite3.OperationalError:
+            pass
+
+
+# 家档证据态：只启用真能判的四档，权威计数只认后两档
+证据态权威 = (&quot;FILED&quot;, &quot;FULL_RECONCILED&quot;)
+证据态全集 = (&quot;UNRESOLVED&quot;, &quot;REPORTED&quot;, &quot;FILED&quot;, &quot;FULL_RECONCILED&quot;)
+权限集 = (&quot;LOCAL&quot;, &quot;INTERNAL&quot;, &quot;REDACTED&quot;)
 
 
 def _证据id(结论, 碎片):
     return hashlib.sha1((&quot;%s|%s&quot; % (结论, 碎片)).encode()).hexdigest()[:12]
 
 
-def 证据_add(结论, 碎片, 权重, 区结论=&quot;知识&quot;, 区碎片=&quot;记忆&quot;, 来源=&quot;&quot;, 时间=None):
+def 证据_add(结论, 碎片, 权重, 区结论=&quot;知识&quot;, 区碎片=&quot;记忆&quot;, 来源=&quot;&quot;, 时间=None,
+             证据态=&quot;REPORTED&quot;, 锚=&quot;&quot;, 权限=&quot;LOCAL&quot;):
     &quot;&quot;&quot;统一证据边：一条「结论 ← 碎片×权重」，跨三区可回溯。
 
     同 结论+碎片 只保留一条（覆盖），不做累加；累加由调用方先算好再写。
+    证据态默认 `REPORTED`（自报），**不计权威**；只有 `FILED`/`FULL_RECONCILED` 才进聚合权。
     &quot;&quot;&quot;
     c = db()
     _证据表(c)
-    c.execute(&quot;INSERT OR REPLACE INTO 证据边 VALUES(?,?,?,?,?,?,?,?)&quot;,
+    c.execute(&quot;INSERT OR REPLACE INTO 证据边 VALUES(?,?,?,?,?,?,?,?,?,?,?)&quot;,
               (_证据id(结论, 碎片), str(结论), str(碎片), float(权重), str(区结论),
-               str(区碎片), str(来源), int(时间 if 时间 is not None else time.time())))
+               str(区碎片), str(来源), int(时间 if 时间 is not None else time.time()),
+               str(证据态), str(锚 or &quot;&quot;), str(权限)))
     c.commit()
     c.close()
     return _证据id(结论, 碎片)
 
 
 def 证据_批量(行):
-    &quot;&quot;&quot;一次连接写多行证据边：行 = (结论, 碎片, 权重[, 区结论, 区碎片, 来源, 时间])。
+    &quot;&quot;&quot;一次连接写多行证据边。
 
+    行 = (结论, 碎片, 权重[, 区结论, 区碎片, 来源, 时间, 证据态, 锚, 权限])
     与 证据_add 逐字段等价（同 id 规则、同覆盖语义），只为省掉每行一次 connect。
     &quot;&quot;&quot;
     行 = list(行 or [])
@@ -1373,12 +1395,15 @@ def 证据_批量(行):
     现在 = int(time.time())
     c = db()
     _证据表(c)
-    c.executemany(&quot;INSERT OR REPLACE INTO 证据边 VALUES(?,?,?,?,?,?,?,?)&quot;,
+    c.executemany(&quot;INSERT OR REPLACE INTO 证据边 VALUES(?,?,?,?,?,?,?,?,?,?,?)&quot;,
                   [(_证据id(r[0], r[1]), str(r[0]), str(r[1]), float(r[2]),
                     str(r[3]) if len(r) &gt; 3 else &quot;知识&quot;,
                     str(r[4]) if len(r) &gt; 4 else &quot;记忆&quot;,
                     str(r[5]) if len(r) &gt; 5 else &quot;&quot;,
-                    int(r[6]) if len(r) &gt; 6 else 现在) for r in 行])
+                    int(r[6]) if len(r) &gt; 6 and r[6] is not None else 现在,
+                    str(r[7]) if len(r) &gt; 7 else &quot;REPORTED&quot;,
+                    str(r[8]) if len(r) &gt; 8 else &quot;&quot;,
+                    str(r[9]) if len(r) &gt; 9 else &quot;LOCAL&quot;) for r in 行])
     c.commit()
     c.close()
     return len(行)
@@ -1388,15 +1413,25 @@ def 证据_批量(行):
 def 证据_列表(结论=None, 上限=200):
     c = db()
     _证据表(c)
+    列 = &quot;结论,碎片,权重,区结论,区碎片,来源,时间,证据态,锚,权限&quot;
     if 结论:
-        rows = c.execute(&quot;SELECT 结论,碎片,权重,区结论,区碎片,来源,时间 FROM 证据边 &quot;
-                         &quot;WHERE 结论=? ORDER BY abs(权重) DESC&quot;, (结论,)).fetchall()
+        rows = c.execute(&quot;SELECT %s FROM 证据边 WHERE 结论=? ORDER BY abs(权重) DESC&quot;
+                         % 列, (结论,)).fetchall()
     else:
-        rows = c.execute(&quot;SELECT 结论,碎片,权重,区结论,区碎片,来源,时间 FROM 证据边 &quot;
-                         &quot;ORDER BY 时间 DESC&quot;).fetchall()
+        rows = c.execute(&quot;SELECT %s FROM 证据边 ORDER BY 时间 DESC&quot; % 列).fetchall()
     c.close()
     return [dict(结论=r[0], 碎片=r[1], 权重=r[2], 区结论=r[3], 区碎片=r[4],
-                 来源=r[5], 时间=r[6]) for r in rows][:上限]
+                 来源=r[5], 时间=r[6], 证据态=r[7], 锚=r[8], 权限=r[9])
+            for r in rows][:上限]
+
+
+def 证据_未锚数():
+    c = db()
+    _证据表(c)
+    n = c.execute(&quot;SELECT COUNT(*) FROM 证据边 WHERE COALESCE(锚,&#x27;&#x27;)=&#x27;&#x27;&quot;).fetchone()[0]
+    c.close()
+    return int(n)
+
 
 
 def 证据_数():
@@ -1415,6 +1450,7 @@ def 证据_待迁_联想(上限=2000):
         &quot;SELECT need,fid,why FROM assoc WHERE NOT EXISTS (SELECT 1 FROM 证据边 e &quot;
         &quot;WHERE e.结论=&#x27;片段:&#x27;||assoc.fid AND e.碎片=&#x27;需求:&#x27;||substr(assoc.need,1,200) &quot;
         &quot;AND e.来源=&#x27;迁移:assoc:&#x27;||substr(COALESCE(assoc.why,&#x27;&#x27;),1,20) &quot;
+        &quot;AND e.证据态=&#x27;REPORTED&#x27; &quot;
         &quot;AND abs(e.权重-(CASE WHEN (COALESCE(assoc.why,&#x27;&#x27;) LIKE &#x27;%失败%&#x27; &quot;
         &quot;OR COALESCE(assoc.why,&#x27;&#x27;) LIKE &#x27;%负%&#x27;) THEN -1.0 ELSE 1.0 END))&lt;1e-9) &quot;
         &quot;LIMIT ?&quot;, (int(上限),)).fetchall()
@@ -1428,7 +1464,7 @@ def 证据_迁移_联想(上限=2000):
     for need, fid, why in 证据_待迁_联想(上限):
         权 = -1.0 if (&quot;失败&quot; in why or &quot;负&quot; in why) else 1.0
         行.append((&quot;片段:%s&quot; % fid, &quot;需求:%s&quot; % need[:200], 权,
-                   &quot;知识&quot;, &quot;记忆&quot;, &quot;迁移:assoc:%s&quot; % why[:20]))
+                   &quot;知识&quot;, &quot;记忆&quot;, &quot;迁移:assoc:%s&quot; % why[:20], None, &quot;REPORTED&quot;))
     return 证据_批量(行)
 
 
@@ -1439,14 +1475,16 @@ def 证据_待迁_共现(上限=2000):
     rows = c.execute(
         &quot;SELECT a,b,w FROM edge WHERE NOT EXISTS (SELECT 1 FROM 证据边 e &quot;
         &quot;WHERE e.结论=&#x27;片段:&#x27;||edge.a AND e.碎片=&#x27;片段:&#x27;||edge.b &quot;
+        &quot;AND e.证据态=&#x27;REPORTED&#x27; &quot;
         &quot;AND abs(e.权重-edge.w)&lt;1e-9) LIMIT ?&quot;, (int(上限),)).fetchall()
     c.close()
     return [(str(a), str(b), float(w)) for a, b, w in rows]
 
 
 def 证据_迁移_共现(上限=2000):
-    &quot;&quot;&quot;共现边 → 证据边（增量）：片段→片段，同属知识区。&quot;&quot;&quot;
-    return 证据_批量([(&quot;片段:%s&quot; % a, &quot;片段:%s&quot; % b, w, &quot;知识&quot;, &quot;知识&quot;, &quot;迁移:共现&quot;)
+    &quot;&quot;&quot;共现边 → 证据边（增量）：片段→片段，同属知识区；共现只是线索，记 REPORTED。&quot;&quot;&quot;
+    return 证据_批量([(&quot;片段:%s&quot; % a, &quot;片段:%s&quot; % b, w, &quot;知识&quot;, &quot;知识&quot;, &quot;迁移:共现&quot;,
+                     None, &quot;REPORTED&quot;)
                      for a, b, w in 证据_待迁_共现(上限)])
 
 
@@ -3654,6 +3692,66 @@ Y1 首次未过：断言写死「链上权 == 1.1」，但该用例执行了两�
 AH3 首跑未过，原因是断言用 `时间` 字段做「是否被重写」的探针，而 `时间` 只到秒——
 同一秒内两次迁移分不出新旧。改为先把全表 `时间` 打成 `1000` 哨兵，只有被重写的边才会带当前时间。
 这是断言写错，不是产品错，产品未因此改动。
+
+## 十一、证据态 / 锚 / 权限三轴（AK）
+
+来源：《家档格式 v1.0（KU-MOL ⊕ YF-1 合流）》的 A 锚射、V 回证、P 权限三层。
+本轮只把**能判**的三轴落到边上，不动主键（内码改造另立一轮）。
+
+### 三列
+
+| 列 | 取值 | 默认 | 理由 |
+|---|---|---|---|
+| 证据态 | `UNRESOLVED` / `REPORTED` / `FILED` / `FULL_RECONCILED` | `REPORTED` | 只启用真能判的四档；`SAMPLED`/`PARTIAL_RECONCILED` 等有抽样机制再加，不空留 |
+| 锚 | O 层内码或 sha256；空串=未锚 | `&quot;&quot;` | 迁移数据确实回不到原件，宁可留空也不冒充已锚（对应反例③失锚） |
+| 权限 | `LOCAL` / `INTERNAL` / `REDACTED` | `LOCAL` | 最保守：不默认可外发（对应反例⑩出版码≠外发许可） |
+
+### 硬规矩：权重按档封顶
+
+权威计数只认 `证据态 ∈ {FILED, FULL_RECONCILED}` 的边；`REPORTED` 与 `UNRESOLVED` 只作明细，
+**即使来源带「题和」标记也不计**。这与既有「只认题和路」的纪律叠加，不是替代。
+
+### 预注册判据
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| AK1 | 表结构 11 列 | `id/结论/碎片/权重/区结论/区碎片/来源/时间/证据态/锚/权限` |
+| AK2 | 旧库自动补列 | 旧 8 列库调用任一写接口后补到 11 列，旧行 `证据态=UNRESOLVED` |
+| AK3 | 默认保守 | `证据_add` 不传证据态 → `REPORTED`，且聚合权仍为 1.0（不计权威） |
+| AK4 | 封顶生效 | 同一条 `+30` 边：`REPORTED` 时聚合权 1.0；改 `FILED` 后 2.0 |
+| AK5 | 迁移打档 | 题和路 `FILED`；工作事件已验证 `FILED`、否则 `REPORTED`；联想/共现 `REPORTED` |
+| AK6 | 锚不冒充 | 迁移出来的边 `锚=&quot;&quot;`；`状态()` 报「未锚边数」 |
+| AK7 | 权限默认不外发 | 迁移边 `权限=LOCAL`；显式传 `REDACTED` 可写入 |
+| AK8 | 旧判据不回归 | AF1（3 次成功→1.3）、AG2（FILED 边翻转→2.0）、AE/AH 全过 |
+
+### 边界（预注册）
+
+1. 本轮**不改主键**：`片段 id` 仍是 `sha1(code)[:12]`，家档反例⑤「内容哈希当主键」仍违规，留给内码轮。
+2. 锚只做**字段与留痕**，不做「失锚禁止入已核集」的强制闸——那需要 O 层真存原件，当前没有。
+3. 权限只做**记账**，不做外发前的拦截；拦截要等有外发通路再立判据。
+
+### 实测回执
+
+| 编号 | 结果 | 实测 |
+|---|---|---|
+| AK1 | 通过 | 11 列：`id/结论/碎片/权重/区结论/区碎片/来源/时间/证据态/锚/权限`（AE1 同步由 8 列改 11 列） |
+| AK2 | 通过 | 手工建旧 8 列库并插 1 行，调一次写接口后补到 11 列；旧行 `UNRESOLVED / 锚=&quot;&quot;/ LOCAL` |
+| AK3 | 通过 | 不传证据态写 `+30` → `REPORTED`，聚合权 `1.0 → 1.0`（不计权威） |
+| AK4 | 通过 | 同一条 `+30` 改成 `FILED` → 聚合权立刻 `2.0`（封顶生效） |
+| AK5 | 通过 | 迁移打档：题和 `{FILED}`、工作事件 `{FILED}`、联想 `{REPORTED}`、共现 `{REPORTED}` |
+| AK6 | 通过 | 15 条迁移边锚全部为空，`状态()` 的「未锚边」= 15 = 总数 |
+| AK7 | 通过 | 迁移边权限全 `LOCAL`；显式传 `REDACTED` 能写入 |
+| AK8 | 通过 | AE2/AF1/AG2/AH2 全过，无回归 |
+
+含 AE/AF/AG/AH 共 **31/31**；全量回归 **16/16**、口径 **9/9**、上游 `test_expbook.py` **35/35**。
+
+### 这一轮真正改变了什么
+
+一句实话：**默认不给了**。之前任何调用方写一条 `+30` 的边，片段权立刻就满；
+现在默认落 `REPORTED`，必须先自己声明 `FILED` 才算数。AF3/AF4/AG2 三个老判据因此都补了
+`证据态=&quot;FILED&quot;` 才过——这不是迁就测试，而是**把「谁有权认定通过」这件事从默认值里拿了出来**。
+
+
 
 
 

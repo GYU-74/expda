@@ -464,7 +464,7 @@ class 场域编程会话:
         rows = []
         for frag, 余, 文本, 支持 in zip(pool, 余弦, 文本表, 支持表):
             fid = frag["id"]
-            权 = float(self.state["权"].get(fid, 1.0))
+            权 = float(self._聚合权(fid))
             词分 = len(查询词 & self.exp.tok(文本)) / 查询词数
             相关度 = round(max(0.0, min(1.0, max(float(余), 词分))), 4)
             调制 = round(max(0.2, min(2.0, 权 * (1 + α * float(支持)))), 4)

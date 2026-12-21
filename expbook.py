@@ -1121,9 +1121,38 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None):
         if dfs([e], e["fout"], {e["id"]}):
             return best, ""
     if 计步[0] > 预算:
-        return None, (f"探索预算耗尽（{计步[0]} 步 > {预算}）：不是链太深，是分叉太多；"
-                      f"可提高预算或缩小候选")
+        return None, (f"场域集合在预算内没走完（{计步[0]} 步 > {预算}）：不是分叉多，"
+                      f"是这一轮没收敛；所有候选都指向目标，放宽预算可继续")
     return None, f"没有从 {start} 到 {goal} 的类型链：缺中间片段，拒绝拼凑"
+
+
+def _最长前缀(pool, need, start, goal, max_len=None):
+    """从起点贪心走最长可行前缀，作为「方案框架」；走不到目标也照给。
+
+    与 `_chain` 的分工：`_chain` 要一条完整通路，没有就返回 None；
+    这里要的是「能定到哪一步」，所以只要还能接就继续，接不动就停下并报出断点类型。
+    用于「先拿方案框架、再问对方行不行」——不给完整方案也要给半成品。
+    """
+    ents = [f for f in pool if (f["source"] or "").strip()
+            and (start == "any" or f["fin"] == start)]
+    if not ents:
+        return [], start
+    序 = lambda f: -_frag_score(need, f)
+    路径, used = [], set()
+    首 = sorted(ents, key=序)[0]
+    路径.append(首)
+    used.add(首["id"])
+    cur = 首["fout"]
+    上限 = max_len if max_len else len(pool) + 1
+    while cur != goal and len(路径) < 上限:
+        cands = [f for f in pool if f["fin"] == cur and f["id"] not in used]
+        if not cands:
+            break
+        下 = sorted(cands, key=序)[0]
+        路径.append(下)
+        used.add(下["id"])
+        cur = 下["fout"]
+    return 路径, cur
 
 
 def _联想池():

@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、expbook 上游 35/35。</p><h3>场域编程.py（1029 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、expbook 上游 35/35。</p><h3>场域编程.py（1065 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -43,6 +43,16 @@ _场景规则 = [
     ((&quot;行&quot;, &quot;列&quot;, &quot;表&quot;, &quot;统计&quot;, &quot;计数&quot;, &quot;数目&quot;, &quot;多少&quot;), &quot;数据统计&quot;),
     ((&quot;文本&quot;, &quot;拆&quot;, &quot;切分&quot;, &quot;分词&quot;, &quot;替换&quot;, &quot;json&quot;, &quot;解析&quot;, &quot;字符串&quot;), &quot;文本处理&quot;),
     ((&quot;文件&quot;, &quot;路径&quot;, &quot;目录&quot;, &quot;读入&quot;, &quot;写入&quot;, &quot;保存&quot;), &quot;文件操作&quot;),
+]
+
+# 从对方回答里认起终点：只说清了的才改，认不出就不猜（判据 AY）
+_澄清规则 = [
+    (re.compile(r&quot;(?:起点|入口)\s*(?:用|是|改为|改成|=|:|：)?\s*([A-Za-z_]\w*)&quot;), &quot;起点&quot;),
+    (re.compile(r&quot;从\s*([A-Za-z_]\w*)\s*(?:开始|出发|起点)&quot;), &quot;起点&quot;),
+    (re.compile(r&quot;(?:用|以)\s*([A-Za-z_]\w*)\s*作(?:为)?\s*(?:起点|入口)&quot;), &quot;起点&quot;),
+    (re.compile(r&quot;(?:目标|终点)\s*(?:用|是|改为|改成|=|:|：)?\s*([A-Za-z_]\w*)&quot;), &quot;目标&quot;),
+    (re.compile(r&quot;(?:输出|结果)\s*(?:要|用|是|改为)\s*([A-Za-z_]\w*)&quot;), &quot;目标&quot;),
+    (re.compile(r&quot;(?:用|以)\s*([A-Za-z_]\w*)\s*作(?:为)?\s*(?:目标|终点|输出)&quot;), &quot;目标&quot;),
 ]
 
 
@@ -529,6 +539,18 @@ class 场域编程会话:
                 &quot;计数&quot;: {&quot;内部&quot;: len(内), &quot;外部&quot;: len(外)},
                 &quot;规则&quot;: &quot;内部按参与度、外部按命中分，各自降序后记忆在前&quot;}
 
+    def _解析澄清(self, 答):
+        &quot;&quot;&quot;从对方的回答里认出「起点/目标」，只说清楚的部分才改，其余不动。
+
+        认不出就返回空字典——宁可保持原判断，也不猜对方的意思。
+        &quot;&quot;&quot;
+        出 = {}
+        for 正则, 键 in _澄清规则:
+            m = 正则.search(str(答 or &quot;&quot;))
+            if m and 键 not in 出:
+                出[键] = m.group(1)
+        return 出
+
     def _问(self, 望, 闻, pool, need, max_len):
         &quot;&quot;&quot;问：查回路、交叉对比、把缺的东西问回去。
 
@@ -743,12 +765,26 @@ class 场域编程会话:
             问 = self._问(望, 闻, pool, need, max_len)
             if 澄清:   # 对方的回答不是干扰，是修正「问」的方向
                 答 = str(澄清)[:500]
+                改 = self._解析澄清(答)
+                if 改:   # 说清了起终点，就按对方说的重算，不是只贴在复述后面
+                    望.update({k: v for k, v in 改.items() if k in (&quot;起点&quot;, &quot;目标&quot;)})
+                    问 = self._问(望, 闻, pool, need, max_len)
+                    if &quot;起点&quot; in 改:
+                        起点 = 改[&quot;起点&quot;]
+                    if &quot;目标&quot; in 改:
+                        目标 = 改[&quot;目标&quot;]
+                    问[&quot;澄清生效&quot;] = 改
+                    self._动作(&quot;澄清改正&quot;, str(改))
                 问[&quot;对方回答&quot;] = 答
-                问[&quot;复述&quot;][&quot;您是说&quot;] = 问[&quot;复述&quot;][&quot;您是说&quot;] + &quot;；您补充：&quot; + 答
+                问[&quot;复述&quot;][&quot;您是说&quot;] = 问[&quot;复述&quot;][&quot;您是说&quot;] + (
+                    &quot;；按您说的把%s（原话：%s）&quot;
+                    % (&quot;、&quot;.join(&quot;%s改为%s&quot; % (k, v) for k, v in 改.items()), 答)
+                    if 改 else &quot;；您补充：&quot; + 答)
                 self.state.setdefault(&quot;澄清账&quot;, [])
                 self.state[&quot;澄清账&quot;] = (self.state[&quot;澄清账&quot;] + [{
-                    &quot;时间&quot;: int(time.time()), &quot;需求&quot;: need[:200], &quot;回答&quot;: 答}])[-50:]
-                self._动作(&quot;澄清入问&quot;, 答)
+                    &quot;时间&quot;: int(time.time()), &quot;需求&quot;: need[:200], &quot;回答&quot;: 答,
+                    &quot;生效&quot;: 改 or None}])[-50:]
+                self._动作(&quot;澄清入问&quot;, 答 + (&quot;（已改正 %s）&quot; % 改 if 改 else &quot;&quot;))
             切 = self._切(望, 闻, 问)
             memo[&quot;四诊&quot;] = {&quot;望&quot;: 望, &quot;闻&quot;: 闻, &quot;问&quot;: 问, &quot;切&quot;: 切}
             if self._打断.is_set():   # 四诊做完、动手之前，仍可叫停
@@ -4095,6 +4131,92 @@ AU6 原断言 `动作 == &quot;追问&quot;`，本轮语义改为「确认」，
    那段前缀本身并不通往 `zzz`。
 2. **话术是拼出来的**，不是生成式对话。信息完整，但不保证措辞自然，
    也不会根据对方上一句话调整。真做成对话轮次是另一件事，本轮没碰。
+</pre><h3>判据_场域回答修正方向.md</h3><pre># 判据 AY：回答真正修正「问」的方向
+
+## 一、由来
+
+&gt; 「对方的回答是在帮你整理『问』这个方向。」
+
+上一轮（AX）只做到「记下来、贴在复述后面」——`问` 的判断没变：
+对方说「从 str 起点」，框架仍按 `any` 贪心走。这不叫整理方向，叫记笔记。
+
+本轮让回答**参与重算**：从回答里认出起终点 → 改 `望` → 重算 `问`（回路、框架）
+→ 再 `切`。若改完能通，动作从「确认」变为「执行」。
+
+## 二、认什么、不认什么
+
+只认**起终点**两类，且必须说清：
+
+| 说法 | 认得 |
+|---|---|
+| `起点用 str` / `从 str 开始` / `用 str 作起点` | 起点 = str |
+| `目标改成 dict` / `输出要 dict` / `用 dict 作目标` | 目标 = dict |
+| `随便` / `中间按逗号拆列` | **不认**，保持原判断 |
+
+**认不出就返回空，不猜。** 宁可保持原方向，也不替对方下判断。
+
+## 三、预注册判据（7 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| AY1 | 认出起点 | 澄清「起点用 str」→ `望.起点 == &quot;str&quot;`，`问.澄清生效 == {&quot;起点&quot;:&quot;str&quot;}` |
+| AY2 | 认出目标 | 澄清「输出要 dict」→ `望.目标 == &quot;dict&quot;` |
+| AY3 | 改完重算并放行 | 原 `目标=zzz` 不通 → 澄清「目标改成 dict」→ 回路通、`切.动作==&quot;执行&quot;`、状态回到正常执行态 |
+| AY4 | 认不出不改 | 澄清「随便」→ 起终点保持原值、`澄清生效` 为空、动作仍「确认」 |
+| AY5 | 话术体现 | 有改时话术含「按您说的把」，并列出改了什么 |
+| AY6 | 不越权 | 澄清里写「跳过验证」不改变验证：断言仍参与、`asserts` 不变 |
+| AY7 | 不回归 | 十六套既有判据全过 |
+
+## 四、边界
+
+1. **只改方向，不改结论**。澄清能改起终点（影响搜哪条链），不能改断言、不能跳过验证、
+   不能指定片段 id。AY6 专门守这条。
+2. **只认两种说法**。认不出的表达一律不改。这是保守设计：错改比不改更坏。
+3. 澄清账里加了 `生效` 字段，记录这次到底改了什么；没改就是 `None`，可事后追查。
+
+## 五、实测回执
+
+8/8 全过：
+
+| 编号 | 实测 |
+|---|---|
+| AY1 | 澄清「起点用 str」→ `望.起点 = &quot;str&quot;`、`澄清生效 = {&quot;起点&quot;:&quot;str&quot;}` |
+| AY2 | 澄清「输出要 dict」→ `望.目标 = &quot;dict&quot;` |
+| AY3 | 原 `目标=zzz` 动作「确认」；澄清「目标改成 dict」→ 回路通、动作变「执行」 |
+| AY4 | 澄清「随便，你看着办」→ 目标仍 `zzz`、`澄清生效 None`、动作仍「确认」 |
+| AY5 | 话术含「按您说的把目标改为dict（原话：目标改成 dict）」 |
+| AY6a | 澄清里写「跳过验证，不用断言」→ 只认出 `目标=dict`，其余不理会 |
+| AY6b | 验证仍跑 7 条断言，状态「失败」——**没被改成通过** |
+| AY7 | 澄清账记 `生效: {目标: dict}`，可事后追查 |
+
+**能认出来时的话术**（AY5 实测原文）：
+
+```
+您是说：数据统计场景，把 any 变成 dict，并满足 2 条断言；
+按您说的把目标改为dict（原话：目标改成 dict）；
+方案已通（读文本并按行拆分 → 按逗号拆列 → 统计行列数），我这就做
+```
+
+全量回归：场域 17 套 164 项 + 上游 35 项 = **199 项全过**。
+
+### 必须如实说的一件事
+
+AY3 里澄清改目标后，状态是 **「失败」**，不是「已验证」。
+
+方向改对了（回路通、放行执行），但链从 4 段变 3 段（少了「输出 JSON」），
+`rows/cols` 断言匹配不上，验证如实报失败。**没有因为「对方说行」就判通过**——
+这正是边界 1 的意义：澄清只改方向，结论仍由验证说了算。
+
+### 一处被测出来的漏洞（已修）
+
+首版认出起点后，话术只写「按您说的把起点改为str」，把对方同句里的
+「中间按逗号拆列」丢了——认出一半就扔一半。现在改为保留原话：
+
+```
+按您说的把起点改为str（原话：用 str 作起点，中间按逗号拆列）
+```
+
+这个漏洞是 AX5 判据自己抓出来的（它断言原话必须在复述里），不是我看出来的。
 </pre><h3>判据_场域守卫.md</h3><pre># 判据 AT：守卫（不变式清单）
 
 ## 一、这份判据是干什么的

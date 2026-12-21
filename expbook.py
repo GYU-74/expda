@@ -609,6 +609,73 @@ def _证据id(结论, 碎片):
     return hashlib.sha1(("%s|%s" % (结论, 碎片)).encode()).hexdigest()[:12]
 
 
+# ---------- 判定链：只追加的审计账（与权重账分表，见判据 AR） ----------
+def _判定链表(c):
+    c.execute("CREATE TABLE IF NOT EXISTS 判定链(seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+              "结论 TEXT NOT NULL,碎片 TEXT NOT NULL,权重前 REAL,权重后 REAL NOT NULL,"
+              "证据态 TEXT DEFAULT '',来源 TEXT DEFAULT '',区碎片 TEXT DEFAULT '',"
+              "动作 TEXT DEFAULT '',prev_hash TEXT NOT NULL,rec_hash TEXT NOT NULL,"
+              "时间 INTEGER DEFAULT 0)")
+
+
+def _链哈希(环):
+    """照家档口径：除 rec_hash 外全部字段，sort_keys + 紧凑分隔 + 不转义中文。"""
+    obj = {k: v for k, v in 环.items() if k != "rec_hash"}
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _链追加(c, 结论, 碎片, 权重前, 权重后, 证据态, 来源, 区碎片, 动作, 时间):
+    """在既有连接上追加一环；只 INSERT，不 UPDATE、不 DELETE。"""
+    _判定链表(c)
+    row = c.execute("SELECT rec_hash FROM 判定链 ORDER BY seq DESC LIMIT 1").fetchone()
+    环 = {"序号": None, "结论": str(结论), "碎片": str(碎片),
+          "权重前": None if 权重前 is None else round(float(权重前), 6),
+          "权重后": round(float(权重后), 6), "证据态": str(证据态), "来源": str(来源),
+          "区碎片": str(区碎片), "动作": str(动作),
+          "prev_hash": row[0] if row else "GENESIS", "时间": int(时间)}
+    环["序号"] = int(c.execute("SELECT COALESCE(MAX(seq),0)+1 FROM 判定链").fetchone()[0])
+    环["rec_hash"] = _链哈希(环)
+    c.execute("INSERT INTO 判定链(seq,结论,碎片,权重前,权重后,证据态,来源,区碎片,动作,"
+              "prev_hash,rec_hash,时间) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+              (环["序号"], 环["结论"], 环["碎片"], 环["权重前"], 环["权重后"], 环["证据态"],
+               环["来源"], 环["区碎片"], 环["动作"], 环["prev_hash"], 环["rec_hash"],
+               环["时间"]))
+    return 环
+
+
+def 判定链_列表(上限=200, 升序=True):
+    """只读：审计账明细。没有任何写接口暴露，写入只由 证据_add/证据_批量 触发。"""
+    c = db()
+    _判定链表(c)
+    序 = "seq ASC" if 升序 else "seq DESC"
+    rows = c.execute("SELECT seq,结论,碎片,权重前,权重后,证据态,来源,区碎片,动作,"
+                     "prev_hash,rec_hash,时间 FROM 判定链 ORDER BY %s LIMIT ?" % 序,
+                     (int(上限),)).fetchall()
+    c.close()
+    keys = "seq 结论 碎片 权重前 权重后 证据态 来源 区碎片 动作 prev_hash rec_hash 时间".split()
+    return [dict(zip(keys, r)) for r in rows]
+
+
+def 判定链_校验():
+    """逐环复算 rec_hash 与 prev_hash，返回 (ok, 问题列表, 环数)。"""
+    c = db()
+    _判定链表(c)
+    rows = c.execute("SELECT seq,结论,碎片,权重前,权重后,证据态,来源,区碎片,动作,"
+                     "prev_hash,rec_hash,时间 FROM 判定链 ORDER BY seq ASC").fetchall()
+    c.close()
+    keys = "序号 结论 碎片 权重前 权重后 证据态 来源 区碎片 动作 prev_hash rec_hash 时间".split()
+    前, 问题 = "GENESIS", []
+    for r in rows:
+        环 = dict(zip(keys, r))  # 键名必须与写入时完全一致，否则哈希对不上
+        if 环["prev_hash"] != 前:
+            问题.append((环["序号"], "prev_hash 断链"))
+        if _链哈希(环) != 环["rec_hash"]:
+            问题.append((环["序号"], "rec_hash 不符"))
+        前 = 环["rec_hash"]
+    return (not 问题), 问题, len(rows)
+
+
 def 证据_add(结论, 碎片, 权重, 区结论="知识", 区碎片="记忆", 来源="", 时间=None,
              证据态="REPORTED", 锚="", 权限="LOCAL"):
     """统一证据边：一条「结论 ← 碎片×权重」，跨三区可回溯。
@@ -618,13 +685,25 @@ def 证据_add(结论, 碎片, 权重, 区结论="知识", 区碎片="记忆", �
     """
     c = db()
     _证据表(c)
+    aid = _证据id(结论, 碎片)
+    刻 = int(时间 if 时间 is not None else time.time())
+    旧 = c.execute("SELECT 权重 FROM 证据边 WHERE id=?", (aid,)).fetchone()
     c.execute("INSERT OR REPLACE INTO 证据边 VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-              (_证据id(结论, 碎片), str(结论), str(碎片), float(权重), str(区结论),
-               str(区碎片), str(来源), int(时间 if 时间 is not None else time.time()),
+              (aid, str(结论), str(碎片), float(权重), str(区结论),
+               str(区碎片), str(来源), 刻,
                str(证据态), str(锚 or ""), str(权限)))
+    if 旧 is None:
+        动作 = "新增"
+    elif abs(float(旧[0]) - float(权重)) > 1e-9:
+        动作 = "覆盖"
+    else:
+        动作 = "未变"
+    if 动作 != "未变":  # 值没动就不必污染审计账；改动一律留痕
+        _链追加(c, 结论, 碎片, None if 旧 is None else float(旧[0]), float(权重),
+                证据态, 来源, 区碎片, 动作, 刻)
     c.commit()
     c.close()
-    return _证据id(结论, 碎片)
+    return aid
 
 
 def 证据_批量(行):
@@ -639,18 +718,30 @@ def 证据_批量(行):
     现在 = int(time.time())
     c = db()
     _证据表(c)
-    c.executemany("INSERT OR REPLACE INTO 证据边 VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                  [(_证据id(r[0], r[1]), str(r[0]), str(r[1]), float(r[2]),
-                    str(r[3]) if len(r) > 3 else "知识",
-                    str(r[4]) if len(r) > 4 else "记忆",
-                    str(r[5]) if len(r) > 5 else "",
-                    int(r[6]) if len(r) > 6 and r[6] is not None else 现在,
-                    str(r[7]) if len(r) > 7 else "REPORTED",
-                    str(r[8]) if len(r) > 8 else "",
-                    str(r[9]) if len(r) > 9 else "LOCAL") for r in 行])
+    规范 = [(_证据id(r[0], r[1]), str(r[0]), str(r[1]), float(r[2]),
+             str(r[3]) if len(r) > 3 else "知识",
+             str(r[4]) if len(r) > 4 else "记忆",
+             str(r[5]) if len(r) > 5 else "",
+             int(r[6]) if len(r) > 6 and r[6] is not None else 现在,
+             str(r[7]) if len(r) > 7 else "REPORTED",
+             str(r[8]) if len(r) > 8 else "",
+             str(r[9]) if len(r) > 9 else "LOCAL") for r in 行]
+    旧表 = {}
+    ids = [项[0] for 项 in 规范]
+    for i in range(0, len(ids), 400):  # 分批问旧值，避免大数据量时全表读
+        批 = ids[i:i + 400]
+        旧表.update(dict(c.execute("SELECT id,权重 FROM 证据边 WHERE id IN (%s)"
+                                   % ",".join("?" * len(批)), 批).fetchall()))
+    c.executemany("INSERT OR REPLACE INTO 证据边 VALUES(?,?,?,?,?,?,?,?,?,?,?)", 规范)
+    for 项 in 规范:  # 逐行留痕，口径与 证据_add 一致
+        旧 = 旧表.get(项[0])
+        动作 = "新增" if 旧 is None else ("覆盖" if abs(float(旧) - 项[3]) > 1e-9 else "未变")
+        if 动作 != "未变":
+            _链追加(c, 项[1], 项[2], None if 旧 is None else float(旧), 项[3],
+                    项[8], 项[5], 项[4], 动作, 项[7])
     c.commit()
     c.close()
-    return len(行)
+    return len(规范)
 
 
 

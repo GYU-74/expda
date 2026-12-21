@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、expbook 上游 35/35。</p><h3>场域编程.py（859 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、expbook 上游 35/35。</p><h3>场域编程.py（969 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -36,6 +36,14 @@ _字块式 = re.compile(r&quot;[A-Za-z0-9_]+|[\u4e00-\u9fff]+&quot;)
 扩散系数 = 0.5          # 预注册：邻域强度对排序的贡献权重，未标定
 边加, 边减 = 0.10, 0.05  # 预注册：共现边权步长
 结晶阈 = 3              # 预注册：同一链成功多少次后结晶成件
+
+
+# 望的类别规则：命中数最大者胜，同分按此处顺序取先者（判据 AU2）
+_场景规则 = [
+    ((&quot;行&quot;, &quot;列&quot;, &quot;表&quot;, &quot;统计&quot;, &quot;计数&quot;, &quot;数目&quot;, &quot;多少&quot;), &quot;数据统计&quot;),
+    ((&quot;文本&quot;, &quot;拆&quot;, &quot;切分&quot;, &quot;分词&quot;, &quot;替换&quot;, &quot;json&quot;, &quot;解析&quot;, &quot;字符串&quot;), &quot;文本处理&quot;),
+    ((&quot;文件&quot;, &quot;路径&quot;, &quot;目录&quot;, &quot;读入&quot;, &quot;写入&quot;, &quot;保存&quot;), &quot;文件操作&quot;),
+]
 
 
 def _字块(text):
@@ -464,6 +472,79 @@ class 场域编程会话:
             self._动作(&quot;登记候选&quot;, f&quot;{row[&#x27;名称&#x27;]} → {item[&#x27;id&#x27;]}（probed={item[&#x27;probed&#x27;]}）&quot;)
         return 登记
 
+    def _望(self, need, asserts, 功能, 目标, 起点):
+        &quot;&quot;&quot;望：看场景、定类别。只用关键词命中数，不是语义模型；不参与代码选择。
+
+        命中相同时按规则顺序取先者，保证同一句话永远归同一类。
+        &quot;&quot;&quot;
+        文本 = (need + &quot; &quot; + &quot; &quot;.join(asserts or [])).lower()
+        计 = {}
+        for 序, (词表, 名) in enumerate(_场景规则):
+            n = sum(1 for w in 词表 if w in 文本)
+            if n:
+                计[名] = (n, -序)
+        类别 = max(计, key=lambda k: 计[k]) if 计 else &quot;通用&quot;
+        return {&quot;类别&quot;: 类别, &quot;功能&quot;: 功能, &quot;起点&quot;: 起点, &quot;目标&quot;: 目标,
+                &quot;断言数&quot;: len(asserts or []),
+                &quot;命中词&quot;: sorted({w for 词表, _ in _场景规则 for w in 词表 if w in 文本}),
+                &quot;规则&quot;: &quot;关键词命中数最大者胜，同分按规则顺序&quot;}
+
+    def _闻(self, 内部候选, 外部候选):
+        &quot;&quot;&quot;闻：把已有分数排好、标出来源，不新造公式。
+
+        内部沿用 `参与度` 降序（已是唯一排序键），外部沿用 `命中分` 降序。
+        &quot;&quot;&quot;
+        内 = [{&quot;来源&quot;: &quot;记忆&quot;, &quot;id&quot;: r[&quot;id&quot;], &quot;名称&quot;: r[&quot;名称&quot;],
+               &quot;分&quot;: r[&quot;参与度&quot;], &quot;相关度&quot;: r[&quot;相关度&quot;], &quot;片段权&quot;: r[&quot;片段权&quot;]}
+              for r in 内部候选]
+        外 = [{&quot;来源&quot;: &quot;外部&quot;, &quot;名称&quot;: c.get(&quot;名称&quot;), &quot;分&quot;: c.get(&quot;命中分&quot;, 0.0),
+               &quot;相关度&quot;: c.get(&quot;相关度&quot;, 0.0), &quot;记忆权&quot;: c.get(&quot;权重&quot;, 0.0),
+               &quot;sha256&quot;: c.get(&quot;sha256&quot;)}
+              for c in sorted(外部候选 or [], key=lambda c: -(c.get(&quot;命中分&quot;) or 0.0))]
+        答 = 内 + 外
+        return {&quot;内部&quot;: 内, &quot;外部&quot;: 外, &quot;答案序列&quot;: 答,
+                &quot;首选&quot;: 答[0] if 答 else None,
+                &quot;计数&quot;: {&quot;内部&quot;: len(内), &quot;外部&quot;: len(外)},
+                &quot;规则&quot;: &quot;内部按参与度、外部按命中分，各自降序后记忆在前&quot;}
+
+    def _问(self, 望, 闻, pool, need, max_len):
+        &quot;&quot;&quot;问：查回路、交叉对比、把缺的东西问回去。
+
+        待问只在两种硬情况下产生（见判据 AU 边界 3），其余放行给组合器试。
+        &quot;&quot;&quot;
+        起点, 目标 = 望[&quot;起点&quot;], 望[&quot;目标&quot;]
+        链, 原因 = None, &quot;&quot;
+        try:
+            链, 原因 = self.exp._chain(pool, need, 起点, 目标, max_len, None)
+        except Exception as exc:
+            链, 原因 = None, str(exc)
+        回路 = {&quot;通&quot;: bool(链), &quot;预演链&quot;: [f.get(&quot;name&quot;) for f in (链 or [])],
+                &quot;上限&quot;: max_len, &quot;原因&quot;: 原因}
+        入 = {x[&quot;名称&quot;] for x in 闻[&quot;内部&quot;]}
+        出 = {x[&quot;名称&quot;] for x in 闻[&quot;外部&quot;] if x.get(&quot;名称&quot;)}
+        交叉 = {&quot;内部数&quot;: len(入), &quot;外部数&quot;: len(出),
+                &quot;重叠&quot;: sorted(入 &amp; 出), &quot;仅内部&quot;: sorted(入 - 出),
+                &quot;仅外部&quot;: sorted(出 - 入), &quot;一致&quot;: bool(入 &amp; 出)}
+        待问 = []
+        if not 回路[&quot;通&quot;]:
+            有起点 = (起点 == &quot;any&quot;) or any(f.get(&quot;fin&quot;) == 起点 for f in pool)
+            if not 有起点:
+                待问.append({&quot;类&quot;: &quot;缺起点&quot;,
+                             &quot;问&quot;: &quot;没有任何片段的输出类型等于 %s；请给一个起点表达式，&quot;
+                                   &quot;或补一片以它为输出的片段&quot; % 起点})
+            else:
+                待问.append({&quot;类&quot;: &quot;缺中间件&quot;,
+                             &quot;问&quot;: &quot;从 %s 到 %s 在 %d 段内接不上；是不是缺了某类中间件？&quot;
+                                   &quot;请说明要经过哪些步骤&quot; % (起点, 目标, max_len)})
+        return {&quot;回路&quot;: 回路, &quot;交叉&quot;: 交叉, &quot;待问&quot;: 待问}
+
+    def _切(self, 望, 闻, 问):
+        &quot;&quot;&quot;切：给行动。问题没澄清就不动手。&quot;&quot;&quot;
+        if 问[&quot;待问&quot;]:
+            return {&quot;动作&quot;: &quot;追问&quot;, &quot;执行&quot;: False, &quot;交付&quot;: None,
+                    &quot;问题&quot;: [x[&quot;问&quot;] for x in 问[&quot;待问&quot;]]}
+        return {&quot;动作&quot;: &quot;执行&quot;, &quot;执行&quot;: True, &quot;交付&quot;: 闻[&quot;首选&quot;], &quot;问题&quot;: []}
+
     def _外部检索(self, sources, 查询文本):
         &quot;&quot;&quot;外部检索：向量余弦 × 记忆权排序，去重后取前 3 条作策略组外部候选。&quot;&quot;&quot;
         候选, 已见, 文档 = [], set(), []
@@ -606,6 +687,35 @@ class 场域编程会话:
                     # 新片段首轮无快照：调制取自权威账，不用 state[&quot;权&quot;] 缓存（那是显示值）
                     调制[frag[&quot;id&quot;]] = round(float(self._聚合权(frag[&quot;id&quot;])), 4)
             self._动作(&quot;取快照&quot;, f&quot;动作轮 {动作轮}；{len(调制)} 个片段调制先起&quot;)
+            # 四诊：望→闻→问→切，全部在动手之前完成（判据 AU）
+            α = float(self.state[&quot;学习&quot;][&quot;α&quot;])
+            望 = self._望(need, asserts, 功能, 目标, 起点)
+            外部候选 = self._外部检索(sources, 查询文本)
+            外部支持 = self._外部支持度([f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot; for f in pool], 外部候选)
+            内部候选 = self._内部候选(pool, 查询文本, 外部支持, α, 功能)
+            闻 = self._闻(内部候选, 外部候选)
+            问 = self._问(望, 闻, pool, need, max_len)
+            切 = self._切(望, 闻, 问)
+            self._动作(&quot;望&quot;, f&quot;{望[&#x27;类别&#x27;]}：{望[&#x27;命中词&#x27;]}&quot;)
+            self._动作(&quot;闻&quot;, f&quot;内部 {闻[&#x27;计数&#x27;][&#x27;内部&#x27;]}；外部 {闻[&#x27;计数&#x27;][&#x27;外部&#x27;]}；&quot;
+                            f&quot;首选 {闻[&#x27;首选&#x27;][&#x27;名称&#x27;] if 闻[&#x27;首选&#x27;] else &#x27;无&#x27;}&quot;)
+            self._动作(&quot;问&quot;, f&quot;回路{&#x27;通&#x27; if 问[&#x27;回路&#x27;][&#x27;通&#x27;] else &#x27;不通&#x27;}；待问 {len(问[&#x27;待问&#x27;])} 条&quot;,
+                       not 问[&quot;待问&quot;])
+            if not 切[&quot;执行&quot;]:
+                memo[&quot;状态&quot;] = &quot;待问&quot;
+                memo[&quot;四诊&quot;] = {&quot;望&quot;: 望, &quot;闻&quot;: 闻, &quot;问&quot;: 问, &quot;切&quot;: 切}
+                memo[&quot;策略组&quot;] = {&quot;望&quot;: 望, &quot;闻&quot;: 闻, &quot;问&quot;: 问, &quot;切&quot;: 切,
+                                  &quot;内部候选&quot;: 内部候选, &quot;外部候选&quot;: 外部候选,
+                                  &quot;外部支持&quot;: 外部支持, &quot;调制&quot;: 调制, &quot;向量维&quot;: 向量维,
+                                  &quot;融合系数&quot;: α, &quot;动作轮&quot;: 动作轮,
+                                  &quot;规则&quot;: &quot;四诊：望定场景、闻排答案、问查回路、切给行动；&quot;
+                                          &quot;问未澄清不执行&quot;}
+                self.state[&quot;最近策略&quot;] = {&quot;时间&quot;: int(time.time()), &quot;需求&quot;: need[:200],
+                                          **memo[&quot;策略组&quot;]}
+                self._动作(&quot;追问&quot;, &quot;；&quot;.join(切[&quot;问题&quot;]), False)
+                self._save_state()
+                return self._响应(&quot;待问&quot;, {&quot;verdict&quot;: &quot;unverified&quot;, &quot;fragments&quot;: [],
+                                          &quot;gates&quot;: [], &quot;reason&quot;: &quot;；&quot;.join(切[&quot;问题&quot;])}, memo)
             try:
                 stream = io.StringIO()
                 with contextlib.redirect_stdout(stream):
@@ -625,8 +735,8 @@ class 场域编程会话:
                 fragments = raw.get(&quot;fragments&quot;, [])
                 有效 = verdict in (&quot;verified&quot;, &quot;failed&quot;) and bool(fragments)
                 changes, 外部变化, 学习行 = {}, {}, None
-                外部候选, 外部支持, 内部候选, 新调制 = [], {}, [], {}
-                α = float(self.state[&quot;学习&quot;][&quot;α&quot;])
+                # 内部/外部候选与 α 已在四诊阶段算好，这里只补本轮新调制，不再重置
+                新调制 = {}
                 if 有效:
                     联想 = []
                     # 长期记忆的轮次时钟：只在本轮有效验证后推进；关闭时不推进
@@ -702,17 +812,17 @@ class 场域编程会话:
                 if 新调制:
                     self._更新快照(新调制, α)
                 生效轮 = int((self.state.get(&quot;快照&quot;) or {}).get(&quot;轮&quot;, 动作轮 + 1))
-                策略组 = {&quot;内部候选&quot;: 内部候选, &quot;外部候选&quot;: 外部候选,
+                策略组 = {&quot;望&quot;: 望, &quot;闻&quot;: 闻, &quot;问&quot;: 问, &quot;切&quot;: 切,
+                          &quot;内部候选&quot;: 内部候选, &quot;外部候选&quot;: 外部候选,
                           &quot;外部支持&quot;: 外部支持, &quot;调制&quot;: 新调制 or 调制, &quot;向量维&quot;: 向量维,
                           &quot;融合系数&quot;: α, &quot;动作轮&quot;: 动作轮, &quot;生效轮&quot;: 生效轮,
                           &quot;衰减游标&quot;: int(self.state.get(&quot;衰减游标&quot;, 0)),
                           &quot;本次动作调制&quot;: 调制,
-                          &quot;规则&quot;: &quot;先动起来：动作轮用上一轮快照调制；本轮检索与调制在动作后计算，&quot;
-                                  &quot;生效轮=动作轮+1。参与度=相关度×调制（唯一排序键）；&quot;
+                          &quot;规则&quot;: &quot;四诊：望定场景、闻排答案（内部按参与度、外部按命中分）、&quot;
+                                  &quot;问查回路并交叉对比、切给行动；动作轮用上一轮快照调制；&quot;
+                                  &quot;参与度=相关度×调制（唯一排序键）；&quot;
                                   &quot;调制=片段权×(1+α×外部支持度)，限0.2–2.0；&quot;
-                                  &quot;相关度=特征哈希向量余弦（%d 维矩阵乘）；&quot;
-                                  &quot;α 初始 0.30，按真实结果学习；外部资料只作证据不进代码&quot;
-                                  % 向量维}
+                                  &quot;α 初始 0.30，按真实结果学习；外部资料只作证据不进代码&quot;}
                 memo[&quot;策略组&quot;] = 策略组
                 self.state[&quot;最近策略&quot;] = {&quot;时间&quot;: int(time.time()), &quot;需求&quot;: need[:200], **策略组}
                 self._动作(&quot;内部检索&quot;, f&quot;{len(pool)} 个片段；经验 {len(self.state[&#x27;经验&#x27;])} 条&quot;)
@@ -3633,6 +3743,82 @@ e  = 2 × (y − 0.5) × (s − μ)
 第二节预告，不是为通过而改判据。
 
 未执行 Windows 实机、Qt 页面与冻结包；本回执不覆盖这些范围。
+
+</pre><h3>判据_场域四诊分层.md</h3><pre># 判据 AU：组策略箱四层（望·闻·问·切）
+
+## 一、要求
+
+策略组不再是一个平铺的字典，而是四层，层层递进：
+
+| 层 | 名字 | 干什么 | 不许做什么 |
+|---|---|---|---|
+| 一 | **望** | 看场景、定类别 | 不作判断、不碰代码 |
+| 二 | **闻** | 按权重组合排列答案 | 不新造排序公式，必须复用 `参与度` / `命中分` |
+| 三 | **问** | 检查回路、交叉对比、**向对方提问** | 不许自己编缺失的类型 |
+| 四 | **切** | 给出对方要的行动 | 问题未澄清时**不许动手** |
+
+关键约束：**问能阻断切**。回路不通或关键件缺失时，不执行代码组合，而是把「问题」交回去。
+
+## 二、预注册判据（9 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| AU1 | 四层齐全 | `策略组` 含 `望/闻/问/切`，各自必备键不缺 |
+| AU2 | 望能分类 | 「数表行列」「拆文本」「读文件」三句归入三个不同类别 |
+| AU3 | 闻复用既有排序 | 闻的首条 id == `_内部候选` 首条 id；外部按 `命中分` 降序 |
+| AU4 | 问做回路检查 | 含 `回路.通` 与 `回路.预演链`；执行成功时预演链非空 |
+| AU5 | 问做交叉对比 | 含 `交叉.重叠 / 仅内部 / 仅外部`，且能反映两边是否指向同一件 |
+| AU6 | 缺件时切=追问 | 起点类型无任何片段供给 → `切.动作==&quot;追问&quot;`、`切.执行==False`、状态「待问」、返回原因含问题原文 |
+| AU7 | 追问问到点上 | 该场景下 `待问[0].类 == &quot;缺中间件&quot;`；若连起点都没有则为 `&quot;缺起点&quot;` |
+| AU8 | 正常时切=执行 | 常规需求 `切.动作==&quot;执行&quot;`、`切.执行==True`、`待问` 为空 |
+| AU9 | 不回归 | 十三套既有判据全过（尤其回归 16 项与证据 31 项） |
+
+## 三、边界（预注册）
+
+1. **不新增排序机制**：闻只做「把已有分数排好、标出来源」，不引入层系数或阈值。
+2. 望的类别靠关键词命中数，**不是语义模型**；命中相同按规则顺序取先者。它只用于分层展示与问题措辞，**不参与代码选择**。
+3. 问的待问**只在两种硬情况下产生**：起点无人供给、或起点有人供给但 `max_len` 内接不到目标。
+   其余情况一律放行给组合器自己试——避免把「组合器能拼出来的链」误判成缺件。
+4. 四层全部写进 `最近策略` 与 `备忘`，可事后复查，但**不改变权重回写口径**。
+
+## 四、实测回执
+
+9/9 全过：
+
+| 编号 | 实测 |
+|---|---|
+| AU1 | 四层必备键无缺失（`缺失 {}`） |
+| AU2 | 「统计表格行列…」→ 数据统计；「按逗号拆开…」→ 文本处理；「读取文件…保存到目录」→ 文件操作 |
+| AU3 | 闻首条 `673df7884ad5` == 内部候选首条；外部 0 条（无资料，排序约束退化成立） |
+| AU4 | **预演链与实际执行链完全一致**：`读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON` |
+| AU5 | 交叉四键齐全；本例内部 5、外部 0、`一致 False` |
+| AU6+AU7a | 起点 `zzz` → 状态「待问」、动作「追问」、`执行 False`、类「缺起点」，原因原文含 `zzz` |
+| AU7b | 起点 any 但目标 `zzz` → 类「缺中间件」，原因「从 any 到 zzz 在 4 段内接不上」 |
+| AU8 | 常规需求 → 动作「执行」、状态「已验证」、待问为空 |
+| AU8b | 追问前后全部片段权逐项相等，**追问一条边都不写** |
+
+全量回归：证据 31、回归 16、口径 9、锚 9、锚接入 6、官方交叉 4、分权 6、
+权重分层 6、检索框架层 4、判定链 7、分层排序 6、守卫 19、上游 35，**全过**。
+
+## 五、实质改动与取舍
+
+**顺序变了**：`内部候选 / 外部候选 / 外部支持` 原先在 `compose` **之后**才计算，
+现在提前到 `compose` **之前**——因为「闻」要排在「问」前，而「问」要在动手前完成。
+这是四诊的必然结果：**先看清楚再动手**。计算次数没增加（仍各一次），
+回归 16 项全过说明结果未变。
+
+**三个保守取舍**：
+
+1. **望的类别不参与代码选择**。它只决定分层展示与追问措辞。如果让它影响选片，
+   就等于给排序加了一个无标定的先验——教材口径不允许。
+2. **闻不引入新公式**。内部沿用 `参与度`，外部沿用 `命中分`，只做排序与标注来源。
+3. **问只在两种硬情况追问**：起点无人供给、或起点有人供给但 `max_len` 内接不到目标。
+   其余一律放行给组合器试——因为组合器有 `usable`/唯一填充者放宽等逻辑，
+   预演不通不等于真的拼不出来，擅自拦下会误杀。
+
+**一处必须承认的弱项**：`_问` 的预演与 `compose` 内部的 `_chain` 是**两次独立调用**。
+本例两者结果完全一致（AU4 已证），但两边若因联想池、边池在两次调用间变化而不一致，
+就会出现「问说通、切去执行、组合器却说没链」。目前同一轮内没有写入，风险很低，未加一致性断言。
 
 </pre><h3>判据_场域守卫.md</h3><pre># 判据 AT：守卫（不变式清单）
 

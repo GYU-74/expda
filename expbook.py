@@ -2,7 +2,7 @@
 # expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
 # 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
 # 设计给小模型当扩展命令调用，所有子命令支持 --json。
-import argparse, ast, hashlib, json, os, re, sqlite3, subprocess, sys, tempfile, time
+import argparse, ast, hashlib, json, os, re, sqlite3, subprocess, sys, tempfile, time, zlib
 
 DB = os.environ.get("EXPBOOK_DB", os.path.expanduser("~/.expbook.db"))
 JUDGE_CMD = os.environ.get("EXPBOOK_JUDGE", "")
@@ -659,6 +659,125 @@ def 证据_数():
     n = c.execute("SELECT COUNT(*) FROM 证据边").fetchone()[0]
     c.close()
     return int(n)
+
+
+# ---------- 证据锚：四段可复算链（判据 AL/AM） ----------
+def _锚档表(c):
+    c.execute("CREATE TABLE IF NOT EXISTS 锚档(锚 TEXT PRIMARY KEY,证据态 TEXT NOT NULL,"
+              "明细 TEXT DEFAULT '',时间 INTEGER DEFAULT 0)")
+
+
+def 锚_解析(串):
+    """v1|源=名字:sha12|工具=名字:sha12|中=名字:sha12|产物=名字:sha12|行为=类:值"""
+    if not str(串).startswith("v1|"):
+        return {}
+    出 = {}
+    for 段 in str(串).split("|")[1:]:
+        键, _, 值 = 段.partition("=")
+        名, _, 码 = 值.partition(":")
+        出[键.strip()] = (名.strip(), 码.strip())
+    return 出
+
+
+def _行为_复算(mzp2路径):
+    """解各层像素并算 Adler-32，按层序拼成行为值；非 MZP2 抛异常。"""
+    with open(mzp2路径, "rb") as f:
+        b = f.read()
+    if b[:4] != b"MZP2":
+        raise ValueError("MAGIC 不符")
+    i, adler, 像素 = 4, [], []
+    while i < len(b) and b[i] in (0, 1):     # 层号只可能是 0/1，尾账以 '{' 开头
+        zl = int.from_bytes(b[i + 25:i + 29], "little")
+        raw = zlib.decompress(b[i + 29:i + 29 + zl])
+        像素.append(list(raw))
+        adler.append("%08x" % zlib.adler32(raw))
+        i += 29 + zl
+    return "+".join(adler), 像素
+
+
+def 锚_复算(锚, 目录):
+    """只拿 源+工具 两件重跑全链，返回 (证据态, 明细)。目录由调用方给，锚里不存路径。"""
+    明 = {}
+    if not all(k in 锚 and 锚[k][0] for k in ("源", "工具", "产物", "行为")):
+        return "REPORTED", {"原因": "缺必填段", "有": sorted(锚)}
+    for 键 in ("源", "工具"):
+        路径 = os.path.join(目录, 锚[键][0])
+        if not os.path.isfile(路径):
+            return "UNRESOLVED", {"原因": "%s 不存在" % 键, "名": 锚[键][0]}
+        if _sha12(路径) != 锚[键][1]:
+            return "UNRESOLVED", {"原因": "%s sha 不符" % 键, "实算": _sha12(路径)}
+    中 = 锚.get("中", ("", ""))
+    with tempfile.TemporaryDirectory() as td:
+        for 键 in ("源", "工具"):
+            with open(os.path.join(目录, 锚[键][0]), "rb") as f:
+                data = f.read()
+            with open(os.path.join(td, 锚[键][0]), "wb") as f:
+                f.write(data)
+        工具路径 = os.path.join(td, 锚["工具"][0])
+        os.chmod(工具路径, 0o755)
+        r = subprocess.run([工具路径, 锚["源"][0]], cwd=td, capture_output=True, timeout=120)
+        if r.returncode != 0:
+            return "UNRESOLVED", {"原因": "编码器退出码", "码": r.returncode}
+        中路径 = os.path.join(td, 中[0] or "产物.elf")
+        if not os.path.isfile(中路径):
+            return "UNRESOLVED", {"原因": "中间产物未生成", "找": 中[0] or "产物.elf"}
+        if 中[1] and _sha12(中路径) != 中[1]:
+            return "UNRESOLVED", {"原因": "中间产物 sha 不符", "实算": _sha12(中路径)}
+        明["中"] = _sha12(中路径)
+        os.chmod(中路径, 0o755)
+        r2 = subprocess.run([中路径], cwd=td, capture_output=True, timeout=120)
+        产物路径 = os.path.join(td, 锚["产物"][0])
+        with open(产物路径, "wb") as f:
+            f.write(r2.stdout)
+        if _sha12(产物路径) != 锚["产物"][1]:
+            return "UNRESOLVED", {"原因": "产物 sha 不符", "实算": _sha12(产物路径),
+                                 "字节": len(r2.stdout)}
+        明["产物"] = _sha12(产物路径)
+        行为值, 像素 = _行为_复算(产物路径)
+        明["行为"] = 行为值
+        if 锚["行为"][1] != 行为值:
+            return "UNRESOLVED", {"原因": "行为值不符", "声明": 锚["行为"][1], "实算": 行为值}
+    return "FILED", 明
+
+
+def 锚_定档(锚串):
+    """只读缓存：返回 FILED/UNRESOLVED/REPORTED，未登记过返回 None。绝不触发复算。"""
+    if not 锚串:
+        return None
+    c = db()
+    _锚档表(c)
+    row = c.execute("SELECT 证据态 FROM 锚档 WHERE 锚=?", (str(锚串),)).fetchone()
+    c.close()
+    return row[0] if row else None
+
+
+def 锚_登记(锚串, 目录):
+    """复算并写缓存。同一锚串重复登记会重算并覆盖（源变了锚里 sha 也会变，自然换键）。"""
+    态, 明细 = 锚_复算(锚_解析(锚串), 目录)
+    c = db()
+    _锚档表(c)
+    c.execute("INSERT OR REPLACE INTO 锚档 VALUES(?,?,?,?)",
+              (str(锚串), str(态), json.dumps(明细, ensure_ascii=False), int(time.time())))
+    c.commit()
+    c.close()
+    return 态, 明细
+
+
+def 证据_登记锚(结论, 碎片, 锚串, 目录):
+    """给一条证据边上锚：复算 → 写缓存 → 回写该边的 锚 与 证据态。"""
+    态, 明细 = 锚_登记(锚串, 目录)
+    c = db()
+    _证据表(c)
+    c.execute("UPDATE 证据边 SET 锚=?,证据态=? WHERE id=?",
+              (str(锚串), str(态), _证据id(结论, 碎片)))
+    c.commit()
+    c.close()
+    return 态, 明细
+
+
+def _sha12(路径):
+    with open(路径, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()[:12]
 
 
 def 证据_待迁_联想(上限=2000):

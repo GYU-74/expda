@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、expbook 上游 35/35。</p><h3>场域编程.py（781 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、expbook 上游 35/35。</p><h3>场域编程.py（788 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -166,11 +166,18 @@ class 场域编程会话:
     def _聚合权(self, fid):
         &quot;&quot;&quot;从证据边聚合片段权：1.0 + 0.1×成功 − 0.2×失败，clamp 0.2–2.0。
 
-        两道闸：来源只认「题和」这一路（权威计数），证据态只认 FILED/FULL_RECONCILED。
-        自报（REPORTED）与未核（UNRESOLVED）只作明细，防止「报了就算通过」。
+        三道闸：证据态只认 FILED/FULL_RECONCILED；来源只认「题和」路；
+        若边带锚，锚档缓存必须 = FILED（未登记或失效都不计，且绝不在此触发复算）。
+        空锚不降级：运行时账沿用 AK 打档，不受锚规则影响。
         &quot;&quot;&quot;
         边 = self.exp.证据_列表(&quot;片段:%s&quot; % fid, 上限=500)
-        权威 = [r for r in 边 if r.get(&quot;证据态&quot;) in self.exp.证据态权威]
+        权威 = []
+        for r in 边:
+            if r.get(&quot;证据态&quot;) not in self.exp.证据态权威:
+                continue
+            if (r.get(&quot;锚&quot;) or &quot;&quot;) and self.exp.锚_定档(r[&quot;锚&quot;]) != &quot;FILED&quot;:
+                continue
+            权威.append(r)
         成 = sum(float(r[&quot;权重&quot;]) for r in 权威
                  if str(r[&quot;来源&quot;]).startswith(&quot;迁移:题和+&quot;) and float(r[&quot;权重&quot;]) &gt; 0)
         败 = sum(-float(r[&quot;权重&quot;]) for r in 权威
@@ -779,11 +786,11 @@ class 场域编程会话:
                     &quot;策略账数&quot;: len(self.state[&quot;策略账&quot;]),
                     &quot;策略账&quot;: self.state[&quot;策略账&quot;][-10:],
                     &quot;成品目录&quot;: &quot;场域编程/compose_out&quot;}
-</pre><h3>expbook.py（1449 行）</h3><pre>#!/usr/bin/env python3
+</pre><h3>expbook.py（1568 行）</h3><pre>#!/usr/bin/env python3
 # expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
 # 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
 # 设计给小模型当扩展命令调用，所有子命令支持 --json。
-import argparse, ast, hashlib, json, os, re, sqlite3, subprocess, sys, tempfile, time
+import argparse, ast, hashlib, json, os, re, sqlite3, subprocess, sys, tempfile, time, zlib
 
 DB = os.environ.get(&quot;EXPBOOK_DB&quot;, os.path.expanduser(&quot;~/.expbook.db&quot;))
 JUDGE_CMD = os.environ.get(&quot;EXPBOOK_JUDGE&quot;, &quot;&quot;)
@@ -1440,6 +1447,125 @@ def 证据_数():
     n = c.execute(&quot;SELECT COUNT(*) FROM 证据边&quot;).fetchone()[0]
     c.close()
     return int(n)
+
+
+# ---------- 证据锚：四段可复算链（判据 AL/AM） ----------
+def _锚档表(c):
+    c.execute(&quot;CREATE TABLE IF NOT EXISTS 锚档(锚 TEXT PRIMARY KEY,证据态 TEXT NOT NULL,&quot;
+              &quot;明细 TEXT DEFAULT &#x27;&#x27;,时间 INTEGER DEFAULT 0)&quot;)
+
+
+def 锚_解析(串):
+    &quot;&quot;&quot;v1|源=名字:sha12|工具=名字:sha12|中=名字:sha12|产物=名字:sha12|行为=类:值&quot;&quot;&quot;
+    if not str(串).startswith(&quot;v1|&quot;):
+        return {}
+    出 = {}
+    for 段 in str(串).split(&quot;|&quot;)[1:]:
+        键, _, 值 = 段.partition(&quot;=&quot;)
+        名, _, 码 = 值.partition(&quot;:&quot;)
+        出[键.strip()] = (名.strip(), 码.strip())
+    return 出
+
+
+def _行为_复算(mzp2路径):
+    &quot;&quot;&quot;解各层像素并算 Adler-32，按层序拼成行为值；非 MZP2 抛异常。&quot;&quot;&quot;
+    with open(mzp2路径, &quot;rb&quot;) as f:
+        b = f.read()
+    if b[:4] != b&quot;MZP2&quot;:
+        raise ValueError(&quot;MAGIC 不符&quot;)
+    i, adler, 像素 = 4, [], []
+    while i &lt; len(b) and b[i] in (0, 1):     # 层号只可能是 0/1，尾账以 &#x27;{&#x27; 开头
+        zl = int.from_bytes(b[i + 25:i + 29], &quot;little&quot;)
+        raw = zlib.decompress(b[i + 29:i + 29 + zl])
+        像素.append(list(raw))
+        adler.append(&quot;%08x&quot; % zlib.adler32(raw))
+        i += 29 + zl
+    return &quot;+&quot;.join(adler), 像素
+
+
+def 锚_复算(锚, 目录):
+    &quot;&quot;&quot;只拿 源+工具 两件重跑全链，返回 (证据态, 明细)。目录由调用方给，锚里不存路径。&quot;&quot;&quot;
+    明 = {}
+    if not all(k in 锚 and 锚[k][0] for k in (&quot;源&quot;, &quot;工具&quot;, &quot;产物&quot;, &quot;行为&quot;)):
+        return &quot;REPORTED&quot;, {&quot;原因&quot;: &quot;缺必填段&quot;, &quot;有&quot;: sorted(锚)}
+    for 键 in (&quot;源&quot;, &quot;工具&quot;):
+        路径 = os.path.join(目录, 锚[键][0])
+        if not os.path.isfile(路径):
+            return &quot;UNRESOLVED&quot;, {&quot;原因&quot;: &quot;%s 不存在&quot; % 键, &quot;名&quot;: 锚[键][0]}
+        if _sha12(路径) != 锚[键][1]:
+            return &quot;UNRESOLVED&quot;, {&quot;原因&quot;: &quot;%s sha 不符&quot; % 键, &quot;实算&quot;: _sha12(路径)}
+    中 = 锚.get(&quot;中&quot;, (&quot;&quot;, &quot;&quot;))
+    with tempfile.TemporaryDirectory() as td:
+        for 键 in (&quot;源&quot;, &quot;工具&quot;):
+            with open(os.path.join(目录, 锚[键][0]), &quot;rb&quot;) as f:
+                data = f.read()
+            with open(os.path.join(td, 锚[键][0]), &quot;wb&quot;) as f:
+                f.write(data)
+        工具路径 = os.path.join(td, 锚[&quot;工具&quot;][0])
+        os.chmod(工具路径, 0o755)
+        r = subprocess.run([工具路径, 锚[&quot;源&quot;][0]], cwd=td, capture_output=True, timeout=120)
+        if r.returncode != 0:
+            return &quot;UNRESOLVED&quot;, {&quot;原因&quot;: &quot;编码器退出码&quot;, &quot;码&quot;: r.returncode}
+        中路径 = os.path.join(td, 中[0] or &quot;产物.elf&quot;)
+        if not os.path.isfile(中路径):
+            return &quot;UNRESOLVED&quot;, {&quot;原因&quot;: &quot;中间产物未生成&quot;, &quot;找&quot;: 中[0] or &quot;产物.elf&quot;}
+        if 中[1] and _sha12(中路径) != 中[1]:
+            return &quot;UNRESOLVED&quot;, {&quot;原因&quot;: &quot;中间产物 sha 不符&quot;, &quot;实算&quot;: _sha12(中路径)}
+        明[&quot;中&quot;] = _sha12(中路径)
+        os.chmod(中路径, 0o755)
+        r2 = subprocess.run([中路径], cwd=td, capture_output=True, timeout=120)
+        产物路径 = os.path.join(td, 锚[&quot;产物&quot;][0])
+        with open(产物路径, &quot;wb&quot;) as f:
+            f.write(r2.stdout)
+        if _sha12(产物路径) != 锚[&quot;产物&quot;][1]:
+            return &quot;UNRESOLVED&quot;, {&quot;原因&quot;: &quot;产物 sha 不符&quot;, &quot;实算&quot;: _sha12(产物路径),
+                                 &quot;字节&quot;: len(r2.stdout)}
+        明[&quot;产物&quot;] = _sha12(产物路径)
+        行为值, 像素 = _行为_复算(产物路径)
+        明[&quot;行为&quot;] = 行为值
+        if 锚[&quot;行为&quot;][1] != 行为值:
+            return &quot;UNRESOLVED&quot;, {&quot;原因&quot;: &quot;行为值不符&quot;, &quot;声明&quot;: 锚[&quot;行为&quot;][1], &quot;实算&quot;: 行为值}
+    return &quot;FILED&quot;, 明
+
+
+def 锚_定档(锚串):
+    &quot;&quot;&quot;只读缓存：返回 FILED/UNRESOLVED/REPORTED，未登记过返回 None。绝不触发复算。&quot;&quot;&quot;
+    if not 锚串:
+        return None
+    c = db()
+    _锚档表(c)
+    row = c.execute(&quot;SELECT 证据态 FROM 锚档 WHERE 锚=?&quot;, (str(锚串),)).fetchone()
+    c.close()
+    return row[0] if row else None
+
+
+def 锚_登记(锚串, 目录):
+    &quot;&quot;&quot;复算并写缓存。同一锚串重复登记会重算并覆盖（源变了锚里 sha 也会变，自然换键）。&quot;&quot;&quot;
+    态, 明细 = 锚_复算(锚_解析(锚串), 目录)
+    c = db()
+    _锚档表(c)
+    c.execute(&quot;INSERT OR REPLACE INTO 锚档 VALUES(?,?,?,?)&quot;,
+              (str(锚串), str(态), json.dumps(明细, ensure_ascii=False), int(time.time())))
+    c.commit()
+    c.close()
+    return 态, 明细
+
+
+def 证据_登记锚(结论, 碎片, 锚串, 目录):
+    &quot;&quot;&quot;给一条证据边上锚：复算 → 写缓存 → 回写该边的 锚 与 证据态。&quot;&quot;&quot;
+    态, 明细 = 锚_登记(锚串, 目录)
+    c = db()
+    _证据表(c)
+    c.execute(&quot;UPDATE 证据边 SET 锚=?,证据态=? WHERE id=?&quot;,
+              (str(锚串), str(态), _证据id(结论, 碎片)))
+    c.commit()
+    c.close()
+    return 态, 明细
+
+
+def _sha12(路径):
+    with open(路径, &quot;rb&quot;) as f:
+        return hashlib.sha256(f.read()).hexdigest()[:12]
 
 
 def 证据_待迁_联想(上限=2000):
@@ -3823,6 +3949,70 @@ AH3 首跑未过，原因是断言用 `时间` 字段做「是否被重写」的
 | expbook / 一式复核 / 一式两文件 SHA256 | 35/35、复核全过、`09f9a8c4c1c6` / `057c2dd587f0` 未变（D8 内复核） |
 
 `场域编程.py` 本版零改动，一式两文件 SHA256 不变。未验证：Windows 实机、冻结包。
+</pre><h3>判据_场域锚接入.md</h3><pre># 判据 AM：锚接入决策（写入、定档、缓存）
+
+## 一、先修正 AL 的适用域
+
+AL 判据写「锚为空 → UNRESOLVED」。**直接接入会毁掉系统**：现有 15 条迁移边全是空锚，
+其中题和路是已验证工作（FILED），若按字面降级，权威计数归零，聚合权全回 1.0。
+
+修正：AL 的空锚规则只适用于「声明要走复算链的边」。运行时账（题和/工作事件/联想/共现）
+**空锚不降级**，沿用 AK 的打档。只有 `锚` 非空的边才进入 AM 的复算定档。
+
+## 二、三道闸（_聚合权 最终形态）
+
+| 闸 | 规则 | 依据 |
+|---|---|---|
+| 一 | `证据态 ∈ {FILED, FULL_RECONCILED}` | AK，自报不计权威 |
+| 二 | 来源只认「题和」路 | AF，避免同一件事重复计 |
+| 三 | **若 `锚` 非空，锚档缓存必须 = FILED** | AM，带锚就要算得回 |
+
+第三闸的推论：
+
+- 带锚但**从未登记**（缓存无记录）→ 不计权威，且**不触发复算**（`_聚合权` 不知道目录，也不许跑子进程）
+- 带锚且登记过、复算失败 → 缓存 `UNRESOLVED`，不计权威
+- 空锚 → 第三闸不生效，由前两闸决定
+
+## 三、复算只在显式入口发生
+
+`证据_登记锚(结论, 碎片, 锚串, 目录)`：复算 → 写缓存 → 回写该边的 `锚` 与 `证据态`。
+`_聚合权` 只读缓存，**永远不跑编码器**。否则每次检索都会为每个片段跑一次 ELF。
+
+## 四、预注册判据
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| AM1 | 空锚不降级 | 接入后 AF1 仍 `1.3`、AK5 打档不变，15 条空锚边权威计数不变 |
+| AM2 | 带锚未登记不计 | 给片段写 `+30`（FILED）后聚合权 2.0；给该边加上锚串但未登记 → 聚合权回 1.0 |
+| AM3 | 登记后生效 | 用真样例登记该锚 → 缓存 `FILED`，聚合权回 2.0 |
+| AM4 | 失效锚降级 | 登记一个产物 sha 改了一位的锚 → 缓存 `UNRESOLVED`，该边不计权威 |
+| AM5 | 不重复复算 | 连续两次 `_聚合权`，第二次子进程调用数为 0 |
+| AM6 | 不回归 | AE/AF/AG/AH/AK 全过；回归 16/16；口径 9/9 |
+
+## 五、边界（预注册）
+
+1. 缓存键是**整串锚**。源文件变了但锚没变 → 不会自动重算，需要重新登记（锚里 sha 会变，所以自然会换键）。
+2. `_聚合权` 对「带锚未登记」一律按未核处理，这是**有意保守**：没算过就当没锚，不当成已通过。
+3. 登记入口需要目录，因为 AL6 禁止锚内存路径；目录由调用方给，不猜。
+
+## 六、实测回执
+
+| 编号 | 结果 | 实测 |
+|---|---|---|
+| AM1 | 通过 | 3 次成功后聚合权仍全 `1.3`，题和打档 `{FILED}`，15 条边锚全空——空锚零影响 |
+| AM2 | 通过 | `+30` 先给 `2.0`；给该边加锚串但未登记 → 回 `1.0`，缓存 `None` |
+| AM3 | 通过 | 登记真样例锚 → 缓存 `FILED`，聚合权回 `2.0`，产物 `266d37223c0d`、行为 `1dee05fb+1dee03fd` |
+| AM4 | 通过 | 产物 sha 改一位 → 缓存 `UNRESOLVED`，原因「产物 sha 不符」，聚合权 `1.0` |
+| AM5 | 通过 | 桩掉 `subprocess.run` 后连做 10 次聚合 + 一次检索，子进程调用 **0** |
+| AM6 | 通过 | 主套件 31/31、回归 16/16、口径 9/9、锚格式 9/9、上游单测 35/35 |
+
+合计 **6/6**。
+
+### 一句话总结这轮
+
+**锚从「一个可以填的字段」变成了「一道不算数就不给权的闸」**：
+带锚就必须登记复算，没登记按未核处理，登记失败直接降级；而 `_聚合权` 永远只读缓存，
+检索路径上一个子进程都不会多跑。
 </pre><h3>判据_场域锚格式.md</h3><pre># 判据 AL：证据锚的格式与复算
 
 ## 一、为什么要有这一条

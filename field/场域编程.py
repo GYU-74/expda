@@ -166,11 +166,18 @@ class 场域编程会话:
     def _聚合权(self, fid):
         """从证据边聚合片段权：1.0 + 0.1×成功 − 0.2×失败，clamp 0.2–2.0。
 
-        两道闸：来源只认「题和」这一路（权威计数），证据态只认 FILED/FULL_RECONCILED。
-        自报（REPORTED）与未核（UNRESOLVED）只作明细，防止「报了就算通过」。
+        三道闸：证据态只认 FILED/FULL_RECONCILED；来源只认「题和」路；
+        若边带锚，锚档缓存必须 = FILED（未登记或失效都不计，且绝不在此触发复算）。
+        空锚不降级：运行时账沿用 AK 打档，不受锚规则影响。
         """
         边 = self.exp.证据_列表("片段:%s" % fid, 上限=500)
-        权威 = [r for r in 边 if r.get("证据态") in self.exp.证据态权威]
+        权威 = []
+        for r in 边:
+            if r.get("证据态") not in self.exp.证据态权威:
+                continue
+            if (r.get("锚") or "") and self.exp.锚_定档(r["锚"]) != "FILED":
+                continue
+            权威.append(r)
         成 = sum(float(r["权重"]) for r in 权威
                  if str(r["来源"]).startswith("迁移:题和+") and float(r["权重"]) > 0)
         败 = sum(-float(r["权重"]) for r in 权威

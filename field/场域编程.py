@@ -594,7 +594,8 @@ class 场域编程会话:
             登记 = self._登记候选(sources, 功能)
             if 登记:
                 memo["登记"] = 登记
-            pool = self.exp.frag()
+            # 框架层：主路径只取 id/name/need 做检索与调制，不读 code（AQ）
+            pool = self.exp.frag(含码=False)
             查询文本 = need + " " + " ".join(asserts)
             快照 = self._取快照()
             动作轮 = int(快照.get("轮", 0))
@@ -776,7 +777,8 @@ class 场域编程会话:
     def 状态(self):
         with self._lock:
             self.exp.DB = self.db_path
-            frags = self.exp.frag()
+            # 只做计数，不读 code（AQ）
+            frags = self.exp.frag(含码=False)
             return {"种类": self.种类, "片段数": len(frags),
                     "候选片段": sum(1 for f in frags if int(f.get("probed", 0)) == 0),
                     "自检通过": sum(1 for f in frags if int(f.get("probed", 0)) == 1),

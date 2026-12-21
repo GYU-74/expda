@@ -121,8 +121,15 @@ class 场域编程会话:
         self._迁移证据()
 
     def _迁移证据(self):
-        """把题和/工作事件/联想/共现同步到统一证据边；按 结论+碎片 去重，可反复调用。"""
-        n = 0
+        """把题和/工作事件/联想/共现增量同步到统一证据边，返回本次写入条数。
+
+        三路源用三种游标：题和是字典且值单调增长，比对上轮快照，值变了才重写；
+        工作事件只追加，记已迁下标；联想与共现可被原地改写，留在库里做反连接。
+        幂等靠「结论+碎片」覆盖，重复调用不会新增。
+        """
+        游 = self.state.setdefault("迁移游标", {})
+        行 = []
+        快照 = 游.setdefault("题和", {})
         for 题, 极 in (self.state.get("题和") or {}).items():
             段 = str(题).split(":")
             fid = 段[-1]
@@ -130,24 +137,27 @@ class 场域编程会话:
             对 = list(极) if isinstance(极, list) else [0, 0]
             正 = int(对[0]) if 对 else 0
             负 = int(对[1]) if len(对) > 1 else 0
+            if 快照.get(题) == [正, 负]:
+                continue
             if 正 > 0:
-                self.exp.证据_add("片段:%s" % fid, "情境:%s" % 功能, float(正),
-                                 "知识", "记忆", "迁移:题和+")
-                n += 1
+                行.append(("片段:%s" % fid, "情境:%s" % 功能, float(正),
+                          "知识", "记忆", "迁移:题和+"))
             if 负 > 0:
-                self.exp.证据_add("片段:%s" % fid, "情境:%s" % 功能, -float(负),
-                                 "知识", "记忆", "迁移:题和-")
-                n += 1
-        for ev in (self.state.get("工作事件") or []):
+                行.append(("片段:%s" % fid, "情境:%s" % 功能, -float(负),
+                          "知识", "记忆", "迁移:题和-"))
+            快照[题] = [正, 负]
+        事件表 = self.state.get("工作事件") or []
+        起 = int(游.get("工作", 0))
+        if 起 > len(事件表):   # 列表被截断过，从头重迁，靠覆盖幂等吸收
+            起 = 0
+        for ev in 事件表[起:]:
             权 = 1.0 if ev.get("结果") == "已验证" else -0.2
-            self.exp.证据_add("片段:%s" % ev.get("片段", ""), "事件:%s" % ev.get("时间", 0),
-                             权, "知识", "工作", "迁移:工作事件")
-            n += 1
-        try:
-            n += self.exp.证据_迁移_assoc()
-            n += self.exp.证据_迁移_edge()
-        except Exception:
-            pass
+            行.append(("片段:%s" % ev.get("片段", ""), "事件:%s" % ev.get("时间", 0),
+                      权, "知识", "工作", "迁移:工作事件"))
+        游["工作"] = len(事件表)
+        n = self.exp.证据_批量(行)
+        n += self.exp.证据_迁移_联想()
+        n += self.exp.证据_迁移_共现()
         self.state["证据已迁移"] = True
         self._save_state()
         return n
@@ -192,6 +202,7 @@ class 场域编程会话:
         state.setdefault("题和", {})
         state.setdefault("链账", {})
         state.setdefault("结晶", {})
+        state.setdefault("迁移游标", {})
         return state
 
     def _save_state(self):

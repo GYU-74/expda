@@ -561,6 +561,13 @@ def _证据表(c):
     c.execute("CREATE TABLE IF NOT EXISTS 证据边(id TEXT PRIMARY KEY,结论 TEXT NOT NULL,"
               "碎片 TEXT NOT NULL,权重 REAL NOT NULL,区结论 TEXT NOT NULL,"
               "区碎片 TEXT NOT NULL,来源 TEXT DEFAULT '',时间 INTEGER DEFAULT 0)")
+    # 增量迁移靠反连接问「这条源行是否已有一条一致的边」，没索引就退化成全表扫
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_证据_键 ON 证据边(结论,碎片)")
+    c.execute("CREATE INDEX IF NOT EXISTS ix_证据_结论 ON 证据边(结论)")
+
+
+def _证据id(结论, 碎片):
+    return hashlib.sha1(("%s|%s" % (结论, 碎片)).encode()).hexdigest()[:12]
 
 
 def 证据_add(结论, 碎片, 权重, 区结论="知识", 区碎片="记忆", 来源="", 时间=None):
@@ -570,13 +577,35 @@ def 证据_add(结论, 碎片, 权重, 区结论="知识", 区碎片="记忆", �
     """
     c = db()
     _证据表(c)
-    aid = hashlib.sha1(("%s|%s" % (结论, 碎片)).encode()).hexdigest()[:12]
     c.execute("INSERT OR REPLACE INTO 证据边 VALUES(?,?,?,?,?,?,?,?)",
-              (aid, str(结论), str(碎片), float(权重), str(区结论), str(区碎片),
-               str(来源), int(时间 if 时间 is not None else time.time())))
+              (_证据id(结论, 碎片), str(结论), str(碎片), float(权重), str(区结论),
+               str(区碎片), str(来源), int(时间 if 时间 is not None else time.time())))
     c.commit()
     c.close()
-    return aid
+    return _证据id(结论, 碎片)
+
+
+def 证据_批量(行):
+    """一次连接写多行证据边：行 = (结论, 碎片, 权重[, 区结论, 区碎片, 来源, 时间])。
+
+    与 证据_add 逐字段等价（同 id 规则、同覆盖语义），只为省掉每行一次 connect。
+    """
+    行 = list(行 or [])
+    if not 行:
+        return 0
+    现在 = int(time.time())
+    c = db()
+    _证据表(c)
+    c.executemany("INSERT OR REPLACE INTO 证据边 VALUES(?,?,?,?,?,?,?,?)",
+                  [(_证据id(r[0], r[1]), str(r[0]), str(r[1]), float(r[2]),
+                    str(r[3]) if len(r) > 3 else "知识",
+                    str(r[4]) if len(r) > 4 else "记忆",
+                    str(r[5]) if len(r) > 5 else "",
+                    int(r[6]) if len(r) > 6 else 现在) for r in 行])
+    c.commit()
+    c.close()
+    return len(行)
+
 
 
 def 证据_列表(结论=None, 上限=200):
@@ -601,32 +630,48 @@ def 证据_数():
     return int(n)
 
 
-def 证据_迁移_assoc():
-    """联想账 → 证据边：成功 +1、失败 −1，碎片为需求原文（记忆区）。"""
+def 证据_待迁_联想(上限=2000):
+    """联想增量：只回传与 assoc 当前行还不一致的边（库内反连接）。"""
     c = db()
     _证据表(c)
-    rows = c.execute("SELECT need,fid,why FROM assoc").fetchall()
+    rows = c.execute(
+        "SELECT need,fid,why FROM assoc WHERE NOT EXISTS (SELECT 1 FROM 证据边 e "
+        "WHERE e.结论='片段:'||assoc.fid AND e.碎片='需求:'||substr(assoc.need,1,200) "
+        "AND e.来源='迁移:assoc:'||substr(COALESCE(assoc.why,''),1,20) "
+        "AND abs(e.权重-(CASE WHEN (COALESCE(assoc.why,'') LIKE '%失败%' "
+        "OR COALESCE(assoc.why,'') LIKE '%负%') THEN -1.0 ELSE 1.0 END))<1e-9) "
+        "LIMIT ?", (int(上限),)).fetchall()
     c.close()
-    n = 0
-    for need, fid, why in rows:
-        权 = -1.0 if ("失败" in (why or "") or "负" in (why or "")) else 1.0
-        证据_add("片段:%s" % fid, "需求:%s" % str(need)[:200], 权,
-                 "知识", "记忆", "迁移:assoc:%s" % str(why)[:20])
-        n += 1
-    return n
+    return [(str(need), str(fid), str(why or "")) for need, fid, why in rows]
 
 
-def 证据_迁移_edge():
-    """共现边 → 证据边：片段→片段，同属知识区。"""
+def 证据_迁移_联想(上限=2000):
+    """联想账 → 证据边（增量）：成功 +1、失败 −1，碎片为需求原文（记忆区）。"""
+    行 = []
+    for need, fid, why in 证据_待迁_联想(上限):
+        权 = -1.0 if ("失败" in why or "负" in why) else 1.0
+        行.append(("片段:%s" % fid, "需求:%s" % need[:200], 权,
+                   "知识", "记忆", "迁移:assoc:%s" % why[:20]))
+    return 证据_批量(行)
+
+
+def 证据_待迁_共现(上限=2000):
+    """共现增量：只回传与 edge 当前权重还不一致的边（库内反连接）。"""
     c = db()
     _证据表(c)
-    rows = c.execute("SELECT a,b,w FROM edge").fetchall()
+    rows = c.execute(
+        "SELECT a,b,w FROM edge WHERE NOT EXISTS (SELECT 1 FROM 证据边 e "
+        "WHERE e.结论='片段:'||edge.a AND e.碎片='片段:'||edge.b "
+        "AND abs(e.权重-edge.w)<1e-9) LIMIT ?", (int(上限),)).fetchall()
     c.close()
-    n = 0
-    for a, b, w in rows:
-        证据_add("片段:%s" % a, "片段:%s" % b, float(w), "知识", "知识", "迁移:共现")
-        n += 1
-    return n
+    return [(str(a), str(b), float(w)) for a, b, w in rows]
+
+
+def 证据_迁移_共现(上限=2000):
+    """共现边 → 证据边（增量）：片段→片段，同属知识区。"""
+    return 证据_批量([("片段:%s" % a, "片段:%s" % b, w, "知识", "知识", "迁移:共现")
+                     for a, b, w in 证据_待迁_共现(上限)])
+
 
 
 def frag_add(feature, name, need, fin, fout, code, source="", probe=""):

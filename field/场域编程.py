@@ -602,7 +602,8 @@ class 场域编程会话:
             调制 = dict(快照.get("调制") or {})
             for frag in pool:
                 if frag["id"] not in 调制:
-                    调制[frag["id"]] = round(float(self.state["权"].get(frag["id"], 1.0)), 4)
+                    # 新片段首轮无快照：调制取自权威账，不用 state["权"] 缓存（那是显示值）
+                    调制[frag["id"]] = round(float(self._聚合权(frag["id"])), 4)
             self._动作("取快照", f"动作轮 {动作轮}；{len(调制)} 个片段调制先起")
             try:
                 stream = io.StringIO()

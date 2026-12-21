@@ -152,6 +152,18 @@ class 场域编程会话:
         self._save_state()
         return n
 
+    def _聚合权(self, fid):
+        """从证据边聚合片段权：1.0 + 0.1×成功 − 0.2×失败，clamp 0.2–2.0。
+
+        只用「题和」这一路（权威计数），工作事件与联想只作明细，避免同一件事重复计。
+        """
+        边 = self.exp.证据_列表("片段:%s" % fid, 上限=500)
+        成 = sum(float(r["权重"]) for r in 边
+                 if str(r["来源"]).startswith("迁移:题和+") and float(r["权重"]) > 0)
+        败 = sum(-float(r["权重"]) for r in 边
+                 if str(r["来源"]).startswith("迁移:题和-") and float(r["权重"]) < 0)
+        return round(max(0.2, min(2.0, 1.0 + 0.1 * 成 - 0.2 * 败)), 3)
+
     def _load_state(self):
         if os.path.isfile(self.state_path):
             with open(self.state_path, encoding="utf-8") as f:

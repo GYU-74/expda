@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 12/12、口径 9/9、expbook 上游 35/35。</p><h3>场域编程.py（754 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 12/12、口径 9/9、expbook 上游 35/35。</p><h3>场域编程.py（766 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -151,6 +151,18 @@ class 场域编程会话:
         self.state[&quot;证据已迁移&quot;] = True
         self._save_state()
         return n
+
+    def _聚合权(self, fid):
+        &quot;&quot;&quot;从证据边聚合片段权：1.0 + 0.1×成功 − 0.2×失败，clamp 0.2–2.0。
+
+        只用「题和」这一路（权威计数），工作事件与联想只作明细，避免同一件事重复计。
+        &quot;&quot;&quot;
+        边 = self.exp.证据_列表(&quot;片段:%s&quot; % fid, 上限=500)
+        成 = sum(float(r[&quot;权重&quot;]) for r in 边
+                 if str(r[&quot;来源&quot;]).startswith(&quot;迁移:题和+&quot;) and float(r[&quot;权重&quot;]) &gt; 0)
+        败 = sum(-float(r[&quot;权重&quot;]) for r in 边
+                 if str(r[&quot;来源&quot;]).startswith(&quot;迁移:题和-&quot;) and float(r[&quot;权重&quot;]) &lt; 0)
+        return round(max(0.2, min(2.0, 1.0 + 0.1 * 成 - 0.2 * 败)), 3)
 
     def _load_state(self):
         if os.path.isfile(self.state_path):
@@ -3450,11 +3462,28 @@ Y1 首次未过：断言写死「链上权 == 1.1」，但该用例执行了两�
    之后永远不再迁（AE2/AE5/AE7 三条未过）。改为**每次执行后增量同步**，靠「结论+碎片」去重。
 2. 去掉标记判断后，`_load_state` 的方法头被误删，`py_compile` 立即报错，已补回。
 
-## 六、边界
+## 七、聚合权对照（AF）
+
+判据：`权(fid) = clamp(1.0 + 0.1×成功 − 0.2×失败, 0.2, 2.0)`，成功/失败只取
+`迁移:题和+` / `迁移:题和-` 两路（工作事件与联想只作明细，避免同一件事重复计）。
+
+| 编号 | 结果 | 实测 |
+|---|---|---|
+| AF1 | 通过 | 3 次成功后 4 个片段标量权都是 `1.3`，聚合权逐一也是 `1.3`，完全吻合 |
+| AF2 | 通过 | 调用聚合前后 `状态[&quot;权&quot;]` 不变（只读） |
+| AF3 | 通过 | 手工写 `+30` → 聚合 `2.0`（上限截断） |
+| AF4 | 通过 | 手工写 `−30` → 聚合 `0.2`（下限截断） |
+
+含 AE 共 **13/13**。这说明**证据边已足以复现现有标量权**，具备切换条件；
+但本轮未切换（决策仍读 `state[&quot;权&quot;]`），只证明等价。
+
+## 八、边界
 
 1. 本轮只建表与迁移，**检索决策未改**（AE9 即为证）。
 2. 同 `结论+碎片` 只保留一条，权重**覆盖而非累加**；累加需调用方先算好，留给下一步「按证据聚合」。
 3. 迁移为全量 upsert，数据量小（十余条），暂未做游标；工作事件上千条时需改为增量。
+4. `_聚合权` 已能等价复现标量，但**尚未接入决策**；切换前必须先证明「切换后同一批需求结果一致」。
+
 
 </pre><h3>判据_场域轮次显示.md</h3><pre># 判据：场域第十版 Qt 第 15 页轮次上屏（先于代码，2026-12-21）
 

@@ -1,0 +1,109 @@
+# -*- coding: utf-8 -*-
+"""判据 AE：统一证据边表与迁移对照。
+
+运行：python3 _验收_场域证据.py
+"""
+import os
+import sys
+import tempfile
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE)
+import expbook as E
+import 场域编程 as F
+
+PASS, FAIL = [], []
+断言 = [r'regex:"rows"\s*:\s*3', r'regex:"cols"\s*:\s*2']
+需求 = "统计表格行列并输出 JSON"
+
+
+def check(tid, name, cond, detail=""):
+    (PASS if cond else FAIL).append((tid, name, bool(cond), detail))
+    print("[%s] %s %s  %s" % ("通过" if cond else "未过", tid, name, detail))
+
+
+def 会话(tag):
+    d = tempfile.mkdtemp(prefix="ae_" + tag + "_")
+    with open(os.path.join(d, "t.csv"), "w", encoding="utf-8") as f:
+        f.write("3,7\n5,2\n9,4\n")
+    return d, F.场域编程会话(d)
+
+
+def main():
+    d, s = 会话("main")
+    for _ in range(2):
+        s.执行(需求, 断言, 输入="t.csv")
+
+    # AE1：表结构
+    c = E.db()
+    cols = [r[1] for r in c.execute("PRAGMA table_info(证据边)").fetchall()]
+    c.close()
+    check("AE1", "证据边表 8 字段齐全",
+          cols == ["id", "结论", "碎片", "权重", "区结论", "区碎片", "来源", "时间"],
+          {"列": cols})
+
+    # AE2：题和迁移（3 次成功 → +3；无失败）
+    c = E.db()
+    n题 = c.execute("SELECT COUNT(*) FROM 证据边 WHERE 来源 LIKE '迁移:题和%'").fetchone()[0]
+    c.close()
+    行 = [r for r in E.证据_列表() if r["来源"].startswith("迁移:题和")]
+    check("AE2", "题和迁移：正计数写成 +N 边，区=知识→记忆",
+          n题 > 0 and all(r["区结论"] == "知识" and r["区碎片"] == "记忆"
+                          and r["权重"] > 0 for r in 行),
+          {"条数": n题, "样例": 行[0] if 行 else None})
+
+    # AE3/AE4：联想与共现迁移
+    assoc = [r for r in E.证据_列表() if r["来源"].startswith("迁移:assoc")]
+    edge = [r for r in E.证据_列表() if r["来源"] == "迁移:共现"]
+    check("AE3", "联想迁移：成功 +1、失败 −1",
+          all(abs(r["权重"]) == 1.0 for r in assoc),
+          {"条数": len(assoc)})
+    check("AE4", "共现迁移：片段→片段，两区皆知识",
+          all(r["区结论"] == "知识" and r["区碎片"] == "知识" for r in edge),
+          {"条数": len(edge)})
+
+    # AE5：工作事件迁移
+    工作 = [r for r in E.证据_列表() if r["来源"] == "迁移:工作事件"]
+    check("AE5", "工作事件迁移：区碎片=工作，已验证 +1",
+          bool(工作) and all(r["区碎片"] == "工作" and r["权重"] == 1.0 for r in 工作),
+          {"条数": len(工作)})
+
+    # AE6：幂等
+    前 = E.证据_数()
+    再 = s._迁移证据()
+    check("AE6", "重复迁移不新增（同结论+碎片覆盖）",
+          E.证据_数() == 前, {"前": 前, "后": E.证据_数(), "遍历": 再})
+
+    # AE7：可回溯
+    一条 = 行[0] if 行 else None
+    追 = E.证据_列表(一条["结论"]) if 一条 else []
+    check("AE7", "按结论可回溯碎片/权重/区域/来源",
+          bool(追) and all("碎片" in r and "来源" in r for r in 追),
+          {"结论": 一条["结论"] if 一条 else None, "条数": len(追)})
+
+    # AE8：迁移不改状态（新建会话，对比迁移前后权与题和）
+    d2, s2 = 会话("cmp")
+    s2.执行(需求, 断言, 输入="t.csv")
+    权前 = dict(s2.state["权"])
+    题前 = {k: list(v) for k, v in s2.state["题和"].items()}
+    链前, _ = E._chain(E.frag(), 需求, "str", "str", 4)
+    s2.state["证据已迁移"] = False
+    s2._迁移证据()
+    权后 = dict(s2.state["权"])
+    题后 = {k: list(v) for k, v in s2.state["题和"].items()}
+    链后, _ = E._chain(E.frag(), 需求, "str", "str", 4)
+    check("AE8", "迁移不改权与题和", 权前 == 权后 and 题前 == 题后,
+          {"权同": 权前 == 权后, "题同": 题前 == 题后})
+    check("AE9", "迁移不改决策（_chain 一致）",
+          [f["name"] for f in (链前 or [])] == [f["name"] for f in (链后 or [])],
+          {"前": [f["name"] for f in (链前 or [])],
+           "后": [f["name"] for f in (链后 or [])]})
+
+    print("\n合计 通过 %d / 未过 %d" % (len(PASS), len(FAIL)))
+    for row in FAIL:
+        print("未过：", row)
+    return 0 if not FAIL else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

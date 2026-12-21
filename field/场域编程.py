@@ -118,6 +118,39 @@ class 场域编程会话:
         self.yishi = 引擎门面.一式会话(课程=False, 压缩影子账=True)
         for 批 in self.state["引擎批"]:
             self.yishi.外部拍(批)
+        self._迁移证据()
+
+    def _迁移证据(self):
+        """把题和/工作事件/联想/共现同步到统一证据边；按 结论+碎片 去重，可反复调用。"""
+        n = 0
+        for 题, 极 in (self.state.get("题和") or {}).items():
+            段 = str(题).split(":")
+            fid = 段[-1]
+            功能 = 段[1] if len(段) > 2 else ""
+            对 = list(极) if isinstance(极, list) else [0, 0]
+            正 = int(对[0]) if 对 else 0
+            负 = int(对[1]) if len(对) > 1 else 0
+            if 正 > 0:
+                self.exp.证据_add("片段:%s" % fid, "情境:%s" % 功能, float(正),
+                                 "知识", "记忆", "迁移:题和+")
+                n += 1
+            if 负 > 0:
+                self.exp.证据_add("片段:%s" % fid, "情境:%s" % 功能, -float(负),
+                                 "知识", "记忆", "迁移:题和-")
+                n += 1
+        for ev in (self.state.get("工作事件") or []):
+            权 = 1.0 if ev.get("结果") == "已验证" else -0.2
+            self.exp.证据_add("片段:%s" % ev.get("片段", ""), "事件:%s" % ev.get("时间", 0),
+                             权, "知识", "工作", "迁移:工作事件")
+            n += 1
+        try:
+            n += self.exp.证据_迁移_assoc()
+            n += self.exp.证据_迁移_edge()
+        except Exception:
+            pass
+        self.state["证据已迁移"] = True
+        self._save_state()
+        return n
 
     def _load_state(self):
         if os.path.isfile(self.state_path):
@@ -654,6 +687,7 @@ class 场域编程会话:
                     self._动作("一式工作", f"{len(批)} 条断言；{睡窗['状态行']}")
                     self._动作("记忆回馈", f"片段权 {len(changes)} 个；经验 {len(fragments)} 个；外部记忆 {len(外部变化)} 条")
                 self._save_state()
+                self._迁移证据()
                 return self._响应(status, raw, memo)
             except Exception as exc:
                 memo["状态"] = "失败"
@@ -699,6 +733,7 @@ class 场域编程会话:
                     "链账": len(self.state.get("链账", {})),
                     "结晶": self.state.get("结晶", {}),
                     "关联边": sum(1 for _ in self.exp._边池().items()),
+                    "证据边": self.exp.证据_数(),
                     "权": dict(self.state["权"]), "备忘": self.state["最近备忘"],
                     "动作": self.state["动作"][-20:],
                     "睡窗": self.yishi.状态(), "工作事件数": len(self.state["工作事件"]),

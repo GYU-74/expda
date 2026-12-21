@@ -557,6 +557,78 @@ def _frag_imports(code):
     return out
 
 
+def _证据表(c):
+    c.execute("CREATE TABLE IF NOT EXISTS 证据边(id TEXT PRIMARY KEY,结论 TEXT NOT NULL,"
+              "碎片 TEXT NOT NULL,权重 REAL NOT NULL,区结论 TEXT NOT NULL,"
+              "区碎片 TEXT NOT NULL,来源 TEXT DEFAULT '',时间 INTEGER DEFAULT 0)")
+
+
+def 证据_add(结论, 碎片, 权重, 区结论="知识", 区碎片="记忆", 来源="", 时间=None):
+    """统一证据边：一条「结论 ← 碎片×权重」，跨三区可回溯。
+
+    同 结论+碎片 只保留一条（覆盖），不做累加；累加由调用方先算好再写。
+    """
+    c = db()
+    _证据表(c)
+    aid = hashlib.sha1(("%s|%s" % (结论, 碎片)).encode()).hexdigest()[:12]
+    c.execute("INSERT OR REPLACE INTO 证据边 VALUES(?,?,?,?,?,?,?,?)",
+              (aid, str(结论), str(碎片), float(权重), str(区结论), str(区碎片),
+               str(来源), int(时间 if 时间 is not None else time.time())))
+    c.commit()
+    c.close()
+    return aid
+
+
+def 证据_列表(结论=None, 上限=200):
+    c = db()
+    _证据表(c)
+    if 结论:
+        rows = c.execute("SELECT 结论,碎片,权重,区结论,区碎片,来源,时间 FROM 证据边 "
+                         "WHERE 结论=? ORDER BY abs(权重) DESC", (结论,)).fetchall()
+    else:
+        rows = c.execute("SELECT 结论,碎片,权重,区结论,区碎片,来源,时间 FROM 证据边 "
+                         "ORDER BY 时间 DESC").fetchall()
+    c.close()
+    return [dict(结论=r[0], 碎片=r[1], 权重=r[2], 区结论=r[3], 区碎片=r[4],
+                 来源=r[5], 时间=r[6]) for r in rows][:上限]
+
+
+def 证据_数():
+    c = db()
+    _证据表(c)
+    n = c.execute("SELECT COUNT(*) FROM 证据边").fetchone()[0]
+    c.close()
+    return int(n)
+
+
+def 证据_迁移_assoc():
+    """联想账 → 证据边：成功 +1、失败 −1，碎片为需求原文（记忆区）。"""
+    c = db()
+    _证据表(c)
+    rows = c.execute("SELECT need,fid,why FROM assoc").fetchall()
+    c.close()
+    n = 0
+    for need, fid, why in rows:
+        权 = -1.0 if ("失败" in (why or "") or "负" in (why or "")) else 1.0
+        证据_add("片段:%s" % fid, "需求:%s" % str(need)[:200], 权,
+                 "知识", "记忆", "迁移:assoc:%s" % str(why)[:20])
+        n += 1
+    return n
+
+
+def 证据_迁移_edge():
+    """共现边 → 证据边：片段→片段，同属知识区。"""
+    c = db()
+    _证据表(c)
+    rows = c.execute("SELECT a,b,w FROM edge").fetchall()
+    c.close()
+    n = 0
+    for a, b, w in rows:
+        证据_add("片段:%s" % a, "片段:%s" % b, float(w), "知识", "知识", "迁移:共现")
+        n += 1
+    return n
+
+
 def frag_add(feature, name, need, fin, fout, code, source="", probe=""):
     """登记片段：一个函数 + 声明输入/输出类型；--probe 可自检。"""
     code = (code or "").strip() + "\n"

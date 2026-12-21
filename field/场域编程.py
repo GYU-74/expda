@@ -113,6 +113,7 @@ class 场域编程会话:
         self.db_path = os.path.join(self.root, "经验册.db")
         self.state_path = os.path.join(self.root, "场状态.json")
         self._lock = threading.RLock()
+        self._打断 = threading.Event()
         import expbook
         import 引擎门面
         self.exp = _册视图(expbook, self.db_path)
@@ -242,6 +243,8 @@ class 场域编程会话:
         state.setdefault("题和", {})
         state.setdefault("链账", {})
         state.setdefault("结晶", {})
+        state.setdefault("澄清账", [])
+        state.setdefault("断点", None)
         state.setdefault("迁移游标", {})
         return state
 
@@ -472,6 +475,25 @@ class 场域编程会话:
             self._动作("登记候选", f"{row['名称']} → {item['id']}（probed={item['probed']}）")
         return 登记
 
+    def 打断(self):
+        """置打断标志：下一次执行在动手前停下，留下断点。协作式，不强杀。"""
+        self._打断.set()
+        return True
+
+    def 清除打断(self):
+        self._打断.clear()
+        return True
+
+    def _被叫停(self, memo, need):
+        """中断收尾：存断点、不组合、不写权。"""
+        memo["状态"] = "已打断"
+        self.state["断点"] = {"时间": int(time.time()), "需求": need[:200],
+                            "四诊": memo.get("四诊"), "原因": "对方打断"}
+        self._动作("打断", "收到打断，本轮未组合", False)
+        self._save_state()
+        return self._响应("已打断", {"verdict": "unverified", "fragments": [], "gates": [],
+                                    "reason": "已按打断停下，未执行组合；可续跑或改需求"}, memo)
+
     def _望(self, need, asserts, 功能, 目标, 起点):
         """望：看场景、定类别。只用关键词命中数，不是语义模型；不参与代码选择。
 
@@ -669,7 +691,7 @@ class 场域编程会话:
         return {"总数": len(rows), "前10": rows[:10]}
 
     def 执行(self, 需求, 断言, 输入="", 资料=None, 功能="代码/表格", 目标="str",
-             起点="any", 最长链=None, 联想=True):
+             起点="any", 最长链=None, 联想=True, 澄清=None):
         need = str(需求 or "").strip()
         if not need or len(need) > 4000:
             raise ValueError("需求必须为 1–4000 字符")
@@ -693,6 +715,8 @@ class 场域编程会话:
                     "资料": self._公开资料(sources), "状态": "检索中"}
             self.state["最近备忘"] = memo
             self._动作("分解", need)
+            if self._打断.is_set():   # 随时可打断：还没动手就先停
+                return self._被叫停(memo, need)
             # 准备材料先起：资料携带的代码先登记为候选，本轮就能参与组合；
             # 权重仍走上一轮快照（异步生效），两者互不阻塞。
             登记 = self._登记候选(sources, 功能)
@@ -717,7 +741,18 @@ class 场域编程会话:
             内部候选 = self._内部候选(pool, 查询文本, 外部支持, α, 功能)
             闻 = self._闻(内部候选, 外部候选)
             问 = self._问(望, 闻, pool, need, max_len)
+            if 澄清:   # 对方的回答不是干扰，是修正「问」的方向
+                答 = str(澄清)[:500]
+                问["对方回答"] = 答
+                问["复述"]["您是说"] = 问["复述"]["您是说"] + "；您补充：" + 答
+                self.state.setdefault("澄清账", [])
+                self.state["澄清账"] = (self.state["澄清账"] + [{
+                    "时间": int(time.time()), "需求": need[:200], "回答": 答}])[-50:]
+                self._动作("澄清入问", 答)
             切 = self._切(望, 闻, 问)
+            memo["四诊"] = {"望": 望, "闻": 闻, "问": 问, "切": 切}
+            if self._打断.is_set():   # 四诊做完、动手之前，仍可叫停
+                return self._被叫停(memo, need)
             self._动作("望", f"{望['类别']}：{望['命中词']}")
             self._动作("闻", f"内部 {闻['计数']['内部']}；外部 {闻['计数']['外部']}；"
                             f"首选 {闻['首选']['名称'] if 闻['首选'] else '无'}")
@@ -920,6 +955,9 @@ class 场域编程会话:
                     "衰减游标": int(self.state.get("衰减游标", 0)),
                     "衰减关闭": bool(self.state.get("衰减关闭")),
                     "情境题数": len(self.state.get("题和", {})),
+                    "打断": bool(self._打断.is_set()),
+                    "断点": self.state.get("断点"),
+                    "澄清账": self.state.get("澄清账", [])[-5:],
                     "链账": len(self.state.get("链账", {})),
                     "结晶": self.state.get("结晶", {}),
                     "关联边": sum(1 for _ in self.exp._边池().items()),

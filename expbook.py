@@ -1436,9 +1436,49 @@ def 步级校验(chain, 输入="", 上限=8):
     return 出
 
 
+def 重规划(chain, pool, need="", 输入="", 上限=3):
+    """步级断了就换同槽候选再试，返回 (最终链, 尝试记录)——判据 BH。
+
+    只换「预跑真抛错」的段：跳过（无可调用函数）不算失败（判据 BE3），不换。
+    同槽 = fin 与 fout 都相同（换完上游接得上、下游不被扯断），且不在当前链上。
+    候选按 `_frag_score` 排序、id 兜底，保证两处调用（预演与 compose）选同一个。
+    全试完仍断就原样返回最后一条——是否放行由断言决定，重规划不冒充成功。
+    """
+    尝试 = []
+    if not chain:
+        return chain, 尝试
+    类型 = lambda t: " ".join(str(t or "").split())
+    当前 = list(chain)
+    for 轮 in range(1, max(1, int(上限)) + 1):
+        码 = frag_码([f["id"] for f in 当前 if not (f.get("code") or "").strip()])
+        结果 = 步级校验([{**f, "code": (f.get("code") or "").strip() or 码.get(f["id"], "")}
+                        for f in 当前], 输入)
+        坏 = [x for x in 结果 if x.get("通过") is False]
+        if not 坏:
+            return 当前, 尝试
+        段, 名, 错 = 坏[0].get("段"), 坏[0].get("名称"), 坏[0].get("错误")
+        if not isinstance(段, int) or not (1 <= 段 <= len(当前)):
+            break
+        原 = 当前[段 - 1]
+        占 = {f["id"] for f in 当前}
+        同槽 = [f for f in pool
+                if 类型(f["fin"]) == 类型(原.get("fin"))
+                and 类型(f["fout"]) == 类型(原.get("fout"))
+                and f["id"] not in 占]
+        同槽.sort(key=lambda f: (-_frag_score(need, {**f, "need": f.get("need") or ""}), f["id"]))
+        尝试.append({"轮": 轮, "段": 段, "失败片段": 名, "错误": str(错)[:120],
+                     "候选数": len(同槽), "换成": 同槽[0]["name"] if 同槽 else None})
+        if not 同槽:
+            break
+        新 = list(当前)
+        新[段 - 1] = 同槽[0]
+        当前 = 新
+    return 当前, 尝试
+
+
 def compose(feature, need, goal="str", start="any", max_len=None, allow_unprobed=False,
             asserts=(), expect=0, reps=1, timeout=60, as_json=False, inp="", assoc=True,
-            weights=None, 时钟=None):
+            weights=None, 时钟=None, 固定链=None, 重试=3):
     """需求 → 片段 → 约束组合 → verify-code。不过闸就不输出代码。"""
     if not (need or "").strip():
         print("compose 需要 --need（一句话说清要干什么）"); return 2
@@ -1450,7 +1490,17 @@ def compose(feature, need, goal="str", start="any", max_len=None, allow_unprobed
         print("片段库为空（或自检失败的片段已被排除）：先用 frag add 登记"); return 1
     chain, why = _chain(pool, need, start, goal, max_len, None, None, 时钟)
     via = {}
-    if not chain and assoc:
+    if 固定链:   # 判据 BH：四诊重规划已定好链，compose 照它执行，不许另找（AZ/BA 的教训）
+        按id = {f["id"]: f for f in allf}
+        补 = frag_码([f["id"] for f in 固定链 if not (f.get("code") or "").strip()])
+        chain = []
+        for f in 固定链:
+            g = dict(按id.get(f["id"], f))
+            if not (g.get("code") or "").strip():
+                g["code"] = 补.get(f["id"], "")
+            chain.append(g)
+        why = ""
+    if not chain and assoc and not 固定链:
         # 联想：跨域放宽，放开 feature 限制全库按需求找
         chain, why2 = _chain(allf, need, start, goal, max_len, None, None, 时钟)
         if chain:
@@ -1477,6 +1527,10 @@ def compose(feature, need, goal="str", start="any", max_len=None, allow_unprobed
             print("可用类型链：" + "，".join(拒绝["available"]))
             print("提示：缺件时登记新片段，不要用生成模型猜一段补上。")
         return 1
+    # 判据 BH：预跑断了就换同槽候选，再断才让断言判——重规划不改判定口径
+    重试记 = []
+    if 重试 and not 固定链:   # 固定链已在四诊重规划过，这里不再换（避免两条路径各换一套）
+        chain, 重试记 = 重规划(chain, allf, need, inp, 重试)
     code, names = _assemble(chain)
     cid = hashlib.sha1((need + code).encode()).hexdigest()[:12]
     keep_dir = os.path.join(os.path.dirname(os.path.abspath(DB)), "compose_out")
@@ -1502,7 +1556,7 @@ def compose(feature, need, goal="str", start="any", max_len=None, allow_unprobed
                reason=res["reason"], code=code, path=saved, gates=res["gates"],
                fragments=[{"id": f["id"], "name": f["name"], "feature": f["feature"],
                            "fin": f["fin"], "fout": f["fout"]} for f in chain],
-               assoc=via, excluded=[f["id"] for f in bad])
+               assoc=via, excluded=[f["id"] for f in bad], 重规划=重试记)
     if as_json:
         print(json.dumps(out, ensure_ascii=False))
     else:

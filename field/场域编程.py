@@ -570,16 +570,19 @@ class 场域编程会话:
                     链, 原因 = 放宽, "按功能未通，跨域放宽后接通"
         except Exception as exc:
             链, 原因 = None, str(exc)
-        回路 = {"通": bool(链), "预演链": [f.get("name") for f in (链 or [])],
-                "上限": max_len if max_len else "不限", "原因": 原因,
-                "同池": len(池), "放宽": bool(允许放宽)}
-        步级 = []
+        步级, 重试记 = [], []
         if 链:   # 步级校验：逐段真跑，定位到第几段断，而不是等整链跑完再判
-            try:   # 链来自框架层（无 code），只补链上这几段的渲染层
-                码 = self.exp.frag_码([f["id"] for f in 链])
-                步级 = self.exp.步级校验([{**f, "code": 码.get(f["id"], "")} for f in 链], 输入)
+            try:   # 判据 BH：断了先换同槽候选再试，换来的候选仍要真跑
+                链, 重试记 = self.exp.重规划(链, 全量, need, 输入)
+                码 = self.exp.frag_码([f["id"] for f in 链 if not (f.get("code") or "").strip()])
+                步级 = self.exp.步级校验(
+                    [{**f, "code": (f.get("code") or "").strip() or 码.get(f["id"], "")} for f in 链], 输入)
             except Exception as exc:
                 步级 = [{"段": 0, "通过": False, "错误": "步级校验异常：%s" % exc}]
+        回路 = {"通": bool(链), "预演链": [f.get("name") for f in (链 or [])],
+                "上限": max_len if max_len else "不限", "原因": 原因,
+                "同池": len(池), "放宽": bool(允许放宽), "重规划": 重试记,
+                "修正链": list(链 or [])}
         入 = {x["名称"] for x in 闻["内部"]}
         出 = {x["名称"] for x in 闻["外部"] if x.get("名称")}
         交叉 = {"内部数": len(入), "外部数": len(出),
@@ -624,11 +627,16 @@ class 场域编程会话:
                     "话术": 话术, "问题": [x["问"] for x in 问["待问"]]}
         链 = 问.get("回路", {}).get("预演链") or []
         坏 = [x for x in (问.get("步级") or []) if x.get("通过") is False]
+        换 = [x for x in (问.get("回路", {}).get("重规划") or []) if x.get("换成")]
+        注 = ""
+        if 换:
+            注 = ("；第 %d 段「%s」预跑断了，已换同槽「%s」再试"
+                  % (换[-1]["段"], 换[-1]["失败片段"], 换[-1]["换成"]))
         附 = ("；但第 %d 段「%s」独立预跑就断了（%s）"
               % (坏[0]["段"], 坏[0].get("名称"), str(坏[0].get("错误"))[:60])) if 坏 else ""
         return {"动作": "执行", "执行": True, "交付": 闻["首选"], "问题": [],
-                "话术": "您是说：%s；类型链能接（%s），我这就试%s"
-                        % (复述, " → ".join(链), 附)}
+                "话术": "您是说：%s；类型链能接（%s），我这就试%s%s"
+                        % (复述, " → ".join(链), 注, 附)}
 
     def _外部检索(self, sources, 查询文本):
         """外部检索：向量余弦 × 记忆权排序，去重后取前 3 条作策略组外部候选。"""
@@ -837,7 +845,8 @@ class 场域编程会话:
                 with contextlib.redirect_stdout(stream):
                     self.exp.compose(功能, need, 目标, 起点, max_len, False,
                                      asserts, 0, 1, 60, True, input_path,
-                                     bool(联想), 调制, 时钟)
+                                     bool(联想), 调制, 时钟,
+                                     问.get("回路", {}).get("修正链") or None)
                 lines = [x for x in stream.getvalue().splitlines() if x.strip()]
                 raw = json.loads(lines[-1]) if lines else {"ok": False, "reason": "组合器无返回"}
                 if "verdict" not in raw:

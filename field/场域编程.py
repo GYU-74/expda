@@ -141,6 +141,14 @@ class 场域编程会话:
         for 批 in self.state["引擎批"]:
             self.yishi.外部拍(批)
         self._迁移证据()
+        新指纹 = self.指纹()
+        旧指纹 = (self.state.get("复现") or {}).get("代码") or {}
+        变 = sorted(k for k in 新指纹 if 旧指纹 and 旧指纹.get(k) != 新指纹[k])
+        self.state["复现"] = {"代码": 新指纹, "指纹变化": 变,
+                             "检查时间": int(time.time())}
+        if 变:
+            self._动作("指纹变化", "；".join(变) + "，行为可能不同于上一帧", False)
+        self._save_state()
 
     def _迁移证据(self):
         """把题和/工作事件/联想/共现增量同步到统一证据边，返回本次写入条数。
@@ -262,8 +270,31 @@ class 场域编程会话:
         state.setdefault("结晶", {})
         state.setdefault("澄清账", [])
         state.setdefault("断点", None)
+        state.setdefault("进行中", None)     # 判据 BJ：一帧里「正在进行的自己」
+        state.setdefault("复现", {})         # 判据 BJ：代码指纹
         state.setdefault("迁移游标", {})
         return state
+
+    def 指纹(self):
+        """两个执行体的 sha256。同文档配不同代码，长出来的是另一个东西（判据 BJ 边界 1）。"""
+        base = os.path.dirname(os.path.abspath(__file__))
+        出 = {}
+        for n in ("场域编程.py", "expbook.py"):
+            p = os.path.join(base, n)
+            try:
+                with open(p, "rb") as f:
+                    出[n] = hashlib.sha256(f.read()).hexdigest()[:16]
+            except OSError:
+                出[n] = None
+        return 出
+
+    def 恢复(self):
+        """看上一帧有没有没闭合的动作。返回 None 表示干净收尾（判据 BJ2）。"""
+        if self.state.get("进行中"):
+            return dict(self.state["进行中"])
+        if self.state.get("断点"):
+            return dict(self.state["断点"])
+        return None
 
     def _save_state(self):
         tmp = self.state_path + ".tmp"
@@ -751,7 +782,7 @@ class 场域编程会话:
         return {"总数": len(rows), "前10": rows[:10]}
 
     def 执行(self, 需求, 断言, 输入="", 资料=None, 功能="代码/表格", 目标="str",
-             起点="any", 最长链=None, 联想=True, 澄清=None):
+             起点="any", 最长链=None, 联想=True, 澄清=None, 续跑=False):
         need = str(需求 or "").strip()
         if not need or len(need) > 4000:
             raise ValueError("需求必须为 1–4000 字符")
@@ -773,6 +804,12 @@ class 场域编程会话:
             memo = {"需求": need, "断言": asserts,
                     "输入": os.path.relpath(input_path, self.data_dir) if input_path else "",
                     "资料": self._公开资料(sources), "状态": "检索中"}
+            # 判据 BJ：一帧从这里开始。断电/换窗口后靠它知道「刚才走到哪」
+            self.state["进行中"] = {
+                "时间": int(time.time()), "需求": need[:500], "断言": list(asserts),
+                "输入": memo["输入"], "功能": 功能, "目标": 目标, "起点": 起点,
+                "阶段": "开始", "链": [], "指纹": (self.state.get("复现") or {}).get("代码") or {}}
+            self._save_state()
             self.state["最近备忘"] = memo
             self._动作("分解", need)
             if self._打断.is_set():   # 随时可打断：还没动手就先停
@@ -826,6 +863,14 @@ class 场域编程会话:
                 self._动作("澄清入问", 答 + ("（已改正 %s）" % 改 if 改 else ""))
             切 = self._切(望, 闻, 问)
             memo["四诊"] = {"望": 望, "闻": 闻, "问": 问, "切": 切}
+            帧 = self.state.get("进行中") or {}
+            if 帧:
+                帧.update({"阶段": "四诊完成",
+                           "链": [f["id"] for f in (问.get("回路", {}).get("修正链") or [])],
+                           "复述": 问.get("复述", {}).get("您是说", ""),
+                           "重规划": 问.get("回路", {}).get("重规划") or []})
+                self.state["进行中"] = 帧
+                self._save_state()
             if self._打断.is_set():   # 四诊做完、动手之前，仍可叫停
                 return self._被叫停(memo, need)
             self._动作("望", f"{望['类别']}：{望['命中词']}")
@@ -850,11 +895,19 @@ class 场域编程会话:
                                           "gates": [], "reason": "；".join(切["问题"])}, memo)
             try:
                 stream = io.StringIO()
+                # 判据 BJ3：续跑就用帧里记下的那条链，不重新检索——否则只是「再做一遍」
+                续链 = None
+                if 续跑:
+                    帧记 = self.state.get("进行中") or {}
+                    ids = 帧记.get("链") or []
+                    if ids:
+                        按id = {f["id"]: f for f in self.exp.frag()}
+                        续链 = [按id[i] for i in ids if i in 按id] or None
+                固定 = 续链 or (问.get("回路", {}).get("修正链") or None)
                 with contextlib.redirect_stdout(stream):
                     self.exp.compose(功能, need, 目标, 起点, max_len, False,
                                      asserts, 0, 1, 60, True, input_path,
-                                     bool(联想), 调制, 时钟,
-                                     问.get("回路", {}).get("修正链") or None)
+                                     bool(联想), 调制, 时钟, 固定)
                 lines = [x for x in stream.getvalue().splitlines() if x.strip()]
                 raw = json.loads(lines[-1]) if lines else {"ok": False, "reason": "组合器无返回"}
                 if "verdict" not in raw:
@@ -998,6 +1051,9 @@ class 场域编程会话:
                 raise
 
     def _响应(self, status, raw, memo):
+        # 判据 BJ1：落定才闭帧；待问/已打断留着，让下一次恢复看得见没做完的事
+        if status in ("已验证", "失败", "未验证", "已拒绝"):
+            self.state["进行中"] = None
         verified = status == "已验证"
         saved = str(raw.get("path") or "") if verified else ""
         if saved:

@@ -663,7 +663,8 @@ class 场域编程会话:
         """
         if not pool:
             return []
-        文本表 = [f"{f['name']} {f['need']}" for f in pool]
+        查询文本 = self.exp.归一词(查询文本)   # 判据 BF：同义词归一只在打分前，不改存储
+        文本表 = [self.exp.归一词(f"{f['name']} {f['need']}") for f in pool]
         余弦 = _余弦矩阵([查询文本], 文本表)[0]
         查询词 = self.exp.tok(查询文本)
         查询词数 = max(1, len(查询词))

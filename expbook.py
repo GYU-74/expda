@@ -24,8 +24,49 @@ def cos(a, b):
     na = sum(x*x for x in a)**.5; nb = sum(y*y for y in b)**.5
     return d/(na*nb) if na and nb else 0.0
 
+# ---------- 同义词表（人工可编辑；没有嵌入模型时的跨措辞兜底，判据 BF） ----------
+# 每行「主词 变体1 变体2 …」，# 后为注释。归一只发生在分词前，不改存储、不影响断言。
+同义词路径 = os.environ.get("EXPBOOK_SYNONYMS",
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "同义词表.txt"))
+_同义词缓存 = {"键": None, "表": {}}
+
+
+def 同义词表():
+    """读同义词表，返回 变体→主词；按 (路径, mtime, 大小) 缓存，文件改了自动重读。"""
+    try:
+        st = os.stat(同义词路径)
+        键 = (同义词路径, st.st_mtime_ns, st.st_size)
+    except OSError:
+        键 = (同义词路径, None, None)
+    if _同义词缓存["键"] == 键:
+        return _同义词缓存["表"]
+    表 = {}
+    try:
+        with open(同义词路径, encoding="utf-8") as f:
+            for 行 in f:
+                词 = 行.split("#", 1)[0].split()
+                if len(词) < 2:
+                    continue
+                for 变体 in 词[1:]:
+                    表[变体.lower()] = 词[0].lower()
+    except OSError:
+        表 = {}
+    _同义词缓存.update({"键": 键, "表": 表})
+    return 表
+
+
+def 归一词(文本):
+    """把变体折成主词；长变体优先，避免短变体先吃掉长词里的字。无表时原样（转小写）返回。"""
+    s = (文本 or "").lower()
+    表 = 同义词表()
+    for 变体 in sorted(表, key=len, reverse=True):
+        if 变体 in s:
+            s = s.replace(变体, 表[变体])
+    return s
+
+
 def tok(t):
-    s = (t or "").lower()
+    s = 归一词(t)
     en = set(re.findall(r"[a-z_]\w{2,}", s))
     zh = re.findall(r"[\u4e00-\u9fff]", s)
     return en | set("".join(x) for x in zip(zh, zh[1:])) | set(zh)

@@ -1037,7 +1037,7 @@ def _frag_sig(f):
     return f"{f['fin']}->{f['fout']}"
 
 
-def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None):
+def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, 时钟=None):
     """按 fin/fout 类型链搜索；走不通就返回 None，绝不硬拼。
 
     max_len=None 表示**不设深度上限**：并列的候选同时探索，深链不该被段数截断。
@@ -1059,7 +1059,7 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None):
         return _frag_score(need, f)
 
     def 联分(f):
-        return _联想分(need, f["id"], 联想池)
+        return _联想分(need, f["id"], 联想池, 时钟)
 
     def 扩分(f):
         """邻域强度：按基分量级归一，邻/(1+邻) 饱和，避免共现无限压过字面。"""
@@ -1317,7 +1317,7 @@ def _选池(feature="", allow_unprobed=False, weights=None, 含码=True):
 
 def compose(feature, need, goal="str", start="any", max_len=None, allow_unprobed=False,
             asserts=(), expect=0, reps=1, timeout=60, as_json=False, inp="", assoc=True,
-            weights=None):
+            weights=None, 时钟=None):
     """需求 → 片段 → 约束组合 → verify-code。不过闸就不输出代码。"""
     if not (need or "").strip():
         print("compose 需要 --need（一句话说清要干什么）"); return 2
@@ -1327,11 +1327,11 @@ def compose(feature, need, goal="str", start="any", max_len=None, allow_unprobed
     bad = [f for f in frag() if f["probed"] == 2] if not allow_unprobed else []
     if not pool:
         print("片段库为空（或自检失败的片段已被排除）：先用 frag add 登记"); return 1
-    chain, why = _chain(pool, need, start, goal, max_len)
+    chain, why = _chain(pool, need, start, goal, max_len, None, None, 时钟)
     via = {}
     if not chain and assoc:
         # 联想：跨域放宽，放开 feature 限制全库按需求找
-        chain, why2 = _chain(allf, need, start, goal, max_len)
+        chain, why2 = _chain(allf, need, start, goal, max_len, None, None, 时钟)
         if chain:
             for f in chain:
                 if feature and feature not in (f["feature"] or ""):

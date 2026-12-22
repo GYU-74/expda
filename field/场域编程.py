@@ -551,7 +551,7 @@ class 场域编程会话:
                 出[键] = m.group(1)
         return 出
 
-    def _问(self, 望, 闻, need, max_len, 调制=None, 允许放宽=True):
+    def _问(self, 望, 闻, need, max_len, 调制=None, 允许放宽=True, 时钟=None):
         """问：查回路、交叉对比、把缺的东西问回去。
 
         待问只在两种硬情况下产生（见判据 AU 边界 3），其余放行给组合器试。
@@ -563,9 +563,9 @@ class 场域编程会话:
         池, 全量 = self.exp._选池(功能, False, 调制, 含码=False)
         链, 原因 = None, ""
         try:
-            链, 原因 = self.exp._chain(池, need, 起点, 目标, max_len, None)
+            链, 原因 = self.exp._chain(池, need, 起点, 目标, max_len, None, None, 时钟)
             if not 链 and 允许放宽:   # 与 compose 的 assoc 放宽一致
-                放宽, _ = self.exp._chain(全量, need, 起点, 目标, max_len, None)
+                放宽, _ = self.exp._chain(全量, need, 起点, 目标, max_len, None, None, 时钟)
                 if 放宽:
                     链, 原因 = 放宽, "按功能未通，跨域放宽后接通"
         except Exception as exc:
@@ -771,13 +771,14 @@ class 场域编程会话:
             外部支持 = self._外部支持度([f"{f['name']} {f['need']}" for f in pool], 外部候选)
             内部候选 = self._内部候选(pool, 查询文本, 外部支持, α, 功能)
             闻 = self._闻(内部候选, 外部候选)
-            问 = self._问(望, 闻, need, max_len, 调制, bool(联想))
+            时钟 = int(self.state.get("衰减游标", 0))
+            问 = self._问(望, 闻, need, max_len, 调制, bool(联想), 时钟)
             if 澄清:   # 对方的回答不是干扰，是修正「问」的方向
                 答 = str(澄清)[:500]
                 改 = self._解析澄清(答)
                 if 改:   # 说清了起终点，就按对方说的重算，不是只贴在复述后面
                     望.update({k: v for k, v in 改.items() if k in ("起点", "目标")})
-                    问 = self._问(望, 闻, need, max_len, 调制, bool(联想))
+                    问 = self._问(望, 闻, need, max_len, 调制, bool(联想), 时钟)
                     if "起点" in 改:
                         起点 = 改["起点"]
                     if "目标" in 改:
@@ -823,7 +824,7 @@ class 场域编程会话:
                 with contextlib.redirect_stdout(stream):
                     self.exp.compose(功能, need, 目标, 起点, max_len, False,
                                      asserts, 0, 1, 60, True, input_path,
-                                     bool(联想), 调制)
+                                     bool(联想), 调制, 时钟)
                 lines = [x for x in stream.getvalue().splitlines() if x.strip()]
                 raw = json.loads(lines[-1]) if lines else {"ok": False, "reason": "组合器无返回"}
                 if "verdict" not in raw:
@@ -845,7 +846,6 @@ class 场域编程会话:
                     if not self.state.get("衰减关闭"):
                         self.state["衰减游标"] = int(self.state.get("衰减游标", 0)) + 1
                     本轮 = int(self.state.get("衰减游标", 0))
-                    self.exp.衰减时钟 = 本轮
                     for frag in fragments:
                         fid = frag["id"]
                         old = float(self.state["权"].get(fid, 1.0))

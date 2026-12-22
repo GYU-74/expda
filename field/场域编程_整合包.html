@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、类型归一 5/5、expbook 上游 35/35。</p><h3>场域编程.py（1074 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、类型归一 5/5、时钟传参 4/4、expbook 上游 35/35。</p><h3>场域编程.py（1074 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -551,7 +551,7 @@ class 场域编程会话:
                 出[键] = m.group(1)
         return 出
 
-    def _问(self, 望, 闻, need, max_len, 调制=None, 允许放宽=True):
+    def _问(self, 望, 闻, need, max_len, 调制=None, 允许放宽=True, 时钟=None):
         &quot;&quot;&quot;问：查回路、交叉对比、把缺的东西问回去。
 
         待问只在两种硬情况下产生（见判据 AU 边界 3），其余放行给组合器试。
@@ -563,9 +563,9 @@ class 场域编程会话:
         池, 全量 = self.exp._选池(功能, False, 调制, 含码=False)
         链, 原因 = None, &quot;&quot;
         try:
-            链, 原因 = self.exp._chain(池, need, 起点, 目标, max_len, None)
+            链, 原因 = self.exp._chain(池, need, 起点, 目标, max_len, None, None, 时钟)
             if not 链 and 允许放宽:   # 与 compose 的 assoc 放宽一致
-                放宽, _ = self.exp._chain(全量, need, 起点, 目标, max_len, None)
+                放宽, _ = self.exp._chain(全量, need, 起点, 目标, max_len, None, None, 时钟)
                 if 放宽:
                     链, 原因 = 放宽, &quot;按功能未通，跨域放宽后接通&quot;
         except Exception as exc:
@@ -771,13 +771,14 @@ class 场域编程会话:
             外部支持 = self._外部支持度([f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot; for f in pool], 外部候选)
             内部候选 = self._内部候选(pool, 查询文本, 外部支持, α, 功能)
             闻 = self._闻(内部候选, 外部候选)
-            问 = self._问(望, 闻, need, max_len, 调制, bool(联想))
+            时钟 = int(self.state.get(&quot;衰减游标&quot;, 0))
+            问 = self._问(望, 闻, need, max_len, 调制, bool(联想), 时钟)
             if 澄清:   # 对方的回答不是干扰，是修正「问」的方向
                 答 = str(澄清)[:500]
                 改 = self._解析澄清(答)
                 if 改:   # 说清了起终点，就按对方说的重算，不是只贴在复述后面
                     望.update({k: v for k, v in 改.items() if k in (&quot;起点&quot;, &quot;目标&quot;)})
-                    问 = self._问(望, 闻, need, max_len, 调制, bool(联想))
+                    问 = self._问(望, 闻, need, max_len, 调制, bool(联想), 时钟)
                     if &quot;起点&quot; in 改:
                         起点 = 改[&quot;起点&quot;]
                     if &quot;目标&quot; in 改:
@@ -823,7 +824,7 @@ class 场域编程会话:
                 with contextlib.redirect_stdout(stream):
                     self.exp.compose(功能, need, 目标, 起点, max_len, False,
                                      asserts, 0, 1, 60, True, input_path,
-                                     bool(联想), 调制)
+                                     bool(联想), 调制, 时钟)
                 lines = [x for x in stream.getvalue().splitlines() if x.strip()]
                 raw = json.loads(lines[-1]) if lines else {&quot;ok&quot;: False, &quot;reason&quot;: &quot;组合器无返回&quot;}
                 if &quot;verdict&quot; not in raw:
@@ -845,7 +846,6 @@ class 场域编程会话:
                     if not self.state.get(&quot;衰减关闭&quot;):
                         self.state[&quot;衰减游标&quot;] = int(self.state.get(&quot;衰减游标&quot;, 0)) + 1
                     本轮 = int(self.state.get(&quot;衰减游标&quot;, 0))
-                    self.exp.衰减时钟 = 本轮
                     for frag in fragments:
                         fid = frag[&quot;id&quot;]
                         old = float(self.state[&quot;权&quot;].get(fid, 1.0))
@@ -2111,7 +2111,7 @@ def _frag_sig(f):
     return f&quot;{f[&#x27;fin&#x27;]}-&gt;{f[&#x27;fout&#x27;]}&quot;
 
 
-def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None):
+def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, 时钟=None):
     &quot;&quot;&quot;按 fin/fout 类型链搜索；走不通就返回 None，绝不硬拼。
 
     max_len=None 表示**不设深度上限**：并列的候选同时探索，深链不该被段数截断。
@@ -2133,7 +2133,7 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None):
         return _frag_score(need, f)
 
     def 联分(f):
-        return _联想分(need, f[&quot;id&quot;], 联想池)
+        return _联想分(need, f[&quot;id&quot;], 联想池, 时钟)
 
     def 扩分(f):
         &quot;&quot;&quot;邻域强度：按基分量级归一，邻/(1+邻) 饱和，避免共现无限压过字面。&quot;&quot;&quot;
@@ -2391,7 +2391,7 @@ def _选池(feature=&quot;&quot;, allow_unprobed=False, weights=None, 含码=Tru
 
 def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=None, allow_unprobed=False,
             asserts=(), expect=0, reps=1, timeout=60, as_json=False, inp=&quot;&quot;, assoc=True,
-            weights=None):
+            weights=None, 时钟=None):
     &quot;&quot;&quot;需求 → 片段 → 约束组合 → verify-code。不过闸就不输出代码。&quot;&quot;&quot;
     if not (need or &quot;&quot;).strip():
         print(&quot;compose 需要 --need（一句话说清要干什么）&quot;); return 2
@@ -2401,11 +2401,11 @@ def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=
     bad = [f for f in frag() if f[&quot;probed&quot;] == 2] if not allow_unprobed else []
     if not pool:
         print(&quot;片段库为空（或自检失败的片段已被排除）：先用 frag add 登记&quot;); return 1
-    chain, why = _chain(pool, need, start, goal, max_len)
+    chain, why = _chain(pool, need, start, goal, max_len, None, None, 时钟)
     via = {}
     if not chain and assoc:
         # 联想：跨域放宽，放开 feature 限制全库按需求找
-        chain, why2 = _chain(allf, need, start, goal, max_len)
+        chain, why2 = _chain(allf, need, start, goal, max_len, None, None, 时钟)
         if chain:
             for f in chain:
                 if feature and feature not in (f[&quot;feature&quot;] or &quot;&quot;):
@@ -4571,6 +4571,66 @@ AN1 首跑未过，解出 `x=1, h=131074`——我把载荷前 2 字节的块数
 
 未执行 Windows 实机、Qt 页面与冻结包；本回执不覆盖这些范围。
 
+</pre><h3>判据_场域时钟传参.md</h3><pre># 判据 BD：联想时钟改传参，多会话不再串号
+
+## 一、由来
+
+已修「多会话串库」（`_册视图` 代理）之后，还有一处同源的残留：
+`expbook.衰减时钟` 是**模块级全局**，场域每次执行都写它一次，
+两个会话交替跑时后写的覆盖先写的，联想分半衰就用了别人的轮次。
+
+这不是新发现——之前列在已知短板里，本轮清掉。
+
+## 二、改法
+
+`_联想分` 本来就有 `时钟` 参数（None 才回落全局），缺的是透传链：
+
+```
+compose(…, 时钟=None) → _chain(…, 时钟=None) → _联想分(…, 时钟)
+```
+
+场域侧：
+
+1. `执行()` 取 `时钟 = state[&quot;衰减游标&quot;]`（与原行为一致：用的是已推进到的轮次）
+2. `_问(…, 时钟)` 与 `compose(…, 时钟)` 都传进去
+3. **删掉 `self.exp.衰减时钟 = 本轮`**——不再写全局
+
+所有新参数都加在末尾且默认 None，不破坏既有位置参数调用。
+
+## 三、预注册判据（4 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| BD1 | 半衰生效 | 同一联想池，时钟 0 的联想分 &gt; 时钟 200 的，且都 &gt; 0 |
+| BD2 | 传参优先于全局 | 把全局设成 99999，传 `时钟=0` 结果与不设全局时逐位相同 |
+| BD3 | 不再写全局 | 跑两轮执行后 `expbook.衰减时钟 == 0` |
+| BD4 | 交替不串 | A、B 两会话交替执行，A 的预演链前后一致 |
+
+## 四、边界（必须如实说）
+
+**BD4 是弱判据**。本例中 A 的预演链不依赖联想分差异，所以「稳定」只说明没被污染，
+不能单独证明串号已修。真正证明的是 BD2（传参优先）与 BD3（不再写全局）两条：
+全局被写才会串，现在既不写、读了也优先用传参。
+
+## 五、实测回执
+
+4/4 全过：
+
+| 编号 | 实测 |
+|---|---|
+| BD1 | 时钟 0 → `4.0`；时钟 200 → `0.25` |
+| BD2 | 全局设 99999，传 0 仍得 `4.0` |
+| BD3 | 两轮执行后全局仍 `0` |
+| BD4 | A 首轮与再跑预演链相同 |
+
+全量回归：场域 20 套 180 项 + 上游 35 项 = **215 项全过**；真实任务两轮已验证。
+
+### 一处自己造成的故障
+
+替换 `问 = self._问(...)` 时把 `时钟 = int(...)` 一并插进了 `if 改:` 分支，
+缩进错位，`py_compile` 直接报 `IndentationError: unexpected indent (783)`。
+按行读回、删掉重复那一行才修好。教训：批量字符串替换后必须立刻编译校验，
+不能等跑测试才发现。
 </pre><h3>判据_场域权重分层读取.md</h3><pre># 判据 AP：权重分层读取（CAD 式 LOD）
 
 ## 一、由来

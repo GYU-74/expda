@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、类型归一 5/5、时钟传参 4/4、步级校验 6/6、同义词表 4/4、真实扩样 5/5、失败重规划 6/6、权重增长 7/7、复现 6/6、无意识公式 6/6、扩样二 5/5、expbook 上游 35/35。</p><h3>场域编程.py（1163 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、类型归一 5/5、时钟传参 4/4、步级校验 6/6、同义词表 4/4、真实扩样 5/5、失败重规划 6/6、权重增长 7/7、复现 6/6、无意识公式 6/6、扩样二 5/5、片段打分健壮性 7/7、expbook 上游 35/35。</p><h3>场域编程.py（1163 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -1161,7 +1161,7 @@ for _名, _成员 in list(vars(场域编程会话).items()):
         continue
     setattr(场域编程会话, _名, _归位(_成员))
 del _名, _成员
-</pre><h3>expbook.py（1941 行）</h3><pre>#!/usr/bin/env python3
+</pre><h3>expbook.py（1945 行）</h3><pre>#!/usr/bin/env python3
 # expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
 # 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
 # 设计给小模型当扩展命令调用，所有子命令支持 --json。
@@ -2232,9 +2232,13 @@ def frag_import(path):
 
 
 def _frag_score(need, f):
-    text = f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot;
+    # 池里可能有外部资料拼出来的候选：字段不全不能让整轮崩（判据 BM）。
+    text = &quot;%s %s&quot; % (f.get(&quot;name&quot;) or &quot;&quot;, f.get(&quot;need&quot;) or &quot;&quot;)
     base = sim(need, text) if SEMANTIC else float(len(tok(need) &amp; tok(text)))
-    return base * max(0.0, float(f.get(&quot;_weight&quot;, 1.0)))
+    # 不能用 `f.get(&quot;_weight&quot;) or 1.0`：那会把 0.0 一并吞成 1.0，压权到零就失效了。
+    w = f.get(&quot;_weight&quot;, 1.0)
+    w = 1.0 if w is None else float(w)
+    return base * max(0.0, w)
 
 
 def _frag_sig(f):
@@ -2304,7 +2308,7 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
         只用于路径计分；候选准入与仲裁带宽仍用原 `基表`（含单字），
         否则「按逗号拆列」这类结构段会因二字零交集被筛掉，统计任务直接断链。
         &quot;&quot;&quot;
-        文本 = f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot;
+        文本 = &quot;%s %s&quot; % (f.get(&quot;name&quot;) or &quot;&quot;, f.get(&quot;need&quot;) or &quot;&quot;)
         if SEMANTIC:
             return sim(need, 文本)   # 语义模式下同样不含权重：加权交给 权差，避免 L 含权、H 双计
         词 = lambda s: {t for t in tok(s) if len(t) &gt; 1}
@@ -5555,6 +5559,69 @@ BE2a/BE2b 首跑双双挂在第 1 段：`NameError: name &#x27;sys&#x27; is not 
 种子片段 `读文本并按行拆分` 是自带 `import sys` 的——片段的约定是**自带导入、可独立执行**，
 步级校验不给隐式全局。改测试，不改代码（给隐式全局等于让片段在登记时能过、真跑时行为不同）。
 
+</pre><h3>判据_场域片段打分健壮性.md</h3><pre># 判据 BM：`_frag_score` 缺键与空权重的健壮性（2026-12-22）
+
+本判据先于代码改动写定。`_frag_score(need, f)` 是排序的入口，会被 `_chain` 的 `基分(f)`
+对池内每个片段调用。池里除了库内标准片段，还可能有外部资料拼出来的候选，
+字段不全不能导致整轮崩溃。
+
+## 一、已复现的报错
+
+```
+{&#x27;name&#x27;: &#x27;甲&#x27;}                            → KeyError: &#x27;need&#x27;
+{&#x27;need&#x27;: &#x27;统计 行列&#x27;}                      → KeyError: &#x27;name&#x27;
+{&#x27;name&#x27;: &#x27;甲&#x27;, &#x27;need&#x27;: &#x27;x&#x27;, &#x27;_weight&#x27;: None} → TypeError: float() argument must be ...
+```
+
+根因：`f[&#x27;name&#x27;]` / `f[&#x27;need&#x27;]` 直接取键；`float(f.get(&quot;_weight&quot;, 1.0))`
+在键存在但值为 `None` 时不会落到默认值。
+
+## 二、口径（不许顺手改语义）
+
+1. 缺 `name` / `need` 时按空字符串参与打分，不报错、不猜内容。
+2. `_weight` 为 `None` 或缺键时按 `1.0`（未调制的默认权）。
+3. **`_weight = 0.0` 必须仍然得 0 分**——这是压权到零的合法手段，
+   不允许写成 `f.get(&quot;_weight&quot;) or 1.0` 把 0.0 一并吞成 1.0。
+4. 负权重仍按原规则 `max(0.0, w)` 截断到 0，不改为绝对值。
+5. `name` / `need` 为 `None` 时同样按空字符串处理。
+6. `_chain` 内的 `净基(f)` 与 `_frag_score` 同源，同样不得因缺键抛错。
+
+## 三、预注册验收
+
+| 编号 | 场景 | 期望 | 红态 |
+|---|---|---|---|
+| BM1 | 缺 `need` | 返回数值，不抛 `KeyError` | 整轮崩 |
+| BM2 | 缺 `name` | 返回数值，不抛 `KeyError` | 整轮崩 |
+| BM3 | `_weight = None` | 按 1.0 计，结果等于不传 `_weight` | `TypeError` |
+| BM4 | `_weight = 0.0` | 结果恰为 `0.0` | 被当成 1.0 |
+| BM5 | `name=None, need=None` | 返回 `0.0`，不抛错 | 字符串拼接崩 |
+| BM6 | `_weight = -3.0` | 结果恰为 `0.0` | 负分进入排序 |
+| BM7 | `_chain` 对缺 `need` 的候选 | 正常返回链或缺口，不抛 `KeyError` | 组链中断 |
+| BM8 | 既有 29 套判据 | 全部不回归 | 为通过而改旧断言 |
+
+## 四、实测回执（2026-12-22，Linux / Python 3.12 / 隔离临时库）
+
+修法：`_frag_score` 与 `_chain` 内的 `净基` 统一改用
+`&quot;%s %s&quot; % (f.get(&quot;name&quot;) or &quot;&quot;, f.get(&quot;need&quot;) or &quot;&quot;)` 取文；
+权重改为先取 `f.get(&quot;_weight&quot;, 1.0)`，仅当 `w is None` 时回落 `1.0`，
+再 `max(0.0, w)`。**没有**写成 `f.get(&quot;_weight&quot;) or 1.0`，否则 0.0 会被吞成 1.0。
+
+| 编号 | 实测证据 | 判 |
+|---|---|---|
+| BM1 | `{&#x27;name&#x27;:&#x27;甲&#x27;}` → `0.0`，无异常 | 通过 |
+| BM2 | `{&#x27;need&#x27;:&#x27;统计 行列&#x27;}` → `7.0`，无异常 | 通过 |
+| BM3 | `_weight=None` 得 `7.0`，与缺省键完全相等 | 通过 |
+| BM4 | `_weight=0.0` → 恰 `0.0` | 通过 |
+| BM5 | `name=None, need=None` → `0.0` | 通过 |
+| BM6 | `_weight=-3.0` → 恰 `0.0` | 通过 |
+| BM7 | 池内混入无 `need` 键的候选，`_chain` 正常出链（读文本→统计日志行与告警→输出 JSON），未抛 `KeyError` | 通过 |
+| BM8 | 场域 30 套 232 项 + expbook 上游 35 = **267 项全过** | 通过 |
+
+说明：BM7 只验「不中断、能出链」。该轮选中「统计日志行与告警」而非「统计行列数」，
+是 L 字面覆盖的结果（需求词元命中不同），不属于健壮性判据的裁决范围，
+不借本判据顺手改选链口径。
+
+未执行 Windows 实机、Qt 页面、冻结包；本回执不覆盖这些范围。
 </pre><h3>判据_场域真实扩样.md</h3><pre># 判据 BG：真实任务扩样——以及扩样抓出来的「短路」真 bug
 
 ## 一、由来（全是真实任务跑出来的）

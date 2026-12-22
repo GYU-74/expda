@@ -1069,9 +1069,13 @@ def frag_import(path):
 
 
 def _frag_score(need, f):
-    text = f"{f['name']} {f['need']}"
+    # 池里可能有外部资料拼出来的候选：字段不全不能让整轮崩（判据 BM）。
+    text = "%s %s" % (f.get("name") or "", f.get("need") or "")
     base = sim(need, text) if SEMANTIC else float(len(tok(need) & tok(text)))
-    return base * max(0.0, float(f.get("_weight", 1.0)))
+    # 不能用 `f.get("_weight") or 1.0`：那会把 0.0 一并吞成 1.0，压权到零就失效了。
+    w = f.get("_weight", 1.0)
+    w = 1.0 if w is None else float(w)
+    return base * max(0.0, w)
 
 
 def _frag_sig(f):
@@ -1141,7 +1145,7 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
         只用于路径计分；候选准入与仲裁带宽仍用原 `基表`（含单字），
         否则「按逗号拆列」这类结构段会因二字零交集被筛掉，统计任务直接断链。
         """
-        文本 = f"{f['name']} {f['need']}"
+        文本 = "%s %s" % (f.get("name") or "", f.get("need") or "")
         if SEMANTIC:
             return sim(need, 文本)   # 语义模式下同样不含权重：加权交给 权差，避免 L 含权、H 双计
         词 = lambda s: {t for t in tok(s) if len(t) > 1}

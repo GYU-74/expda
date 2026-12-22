@@ -1299,6 +1299,19 @@ def _assemble(chain):
     return "\n".join(lines) + "\n", names
 
 
+def _选池(feature="", allow_unprobed=False, weights=None, 含码=True):
+    """compose 与四诊预演共用的选池：同一批片段、同一套过滤、同一套权重。
+
+    预演与实际分属两条代码路径，各写一套筛选就会漂移（真实任务已抓到过一次）。
+    两边都调这里：自检失败的排除、feature 过滤、调制展开，一处定义。
+    """
+    allf = [f for f in frag(含码=含码) if allow_unprobed or f["probed"] != 2]
+    if weights:
+        allf = [{**f, "_weight": float(weights.get(f["id"], 1.0))} for f in allf]
+    pool = [f for f in allf if not feature or feature in (f["feature"] or "")]
+    return pool, allf
+
+
 def compose(feature, need, goal="str", start="any", max_len=None, allow_unprobed=False,
             asserts=(), expect=0, reps=1, timeout=60, as_json=False, inp="", assoc=True,
             weights=None):
@@ -1307,11 +1320,8 @@ def compose(feature, need, goal="str", start="any", max_len=None, allow_unprobed
         print("compose 需要 --need（一句话说清要干什么）"); return 2
     if not asserts:
         print("compose 需要至少一条 --assert：没有断言的组合只能算未验证，不得输出"); return 2
-    allf = [f for f in frag() if allow_unprobed or f["probed"] != 2]
-    if weights:
-        allf = [{**f, "_weight": float(weights.get(f["id"], 1.0))} for f in allf]
+    pool, allf = _选池(feature, allow_unprobed, weights)
     bad = [f for f in frag() if f["probed"] == 2] if not allow_unprobed else []
-    pool = [f for f in allf if not feature or feature in (f["feature"] or "")]
     if not pool:
         print("片段库为空（或自检失败的片段已被排除）：先用 frag add 登记"); return 1
     chain, why = _chain(pool, need, start, goal, max_len)

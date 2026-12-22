@@ -551,27 +551,28 @@ class 场域编程会话:
                 出[键] = m.group(1)
         return 出
 
-    def _问(self, 望, 闻, pool, need, max_len):
+    def _问(self, 望, 闻, need, max_len, 调制=None, 允许放宽=True):
         """问：查回路、交叉对比、把缺的东西问回去。
 
         待问只在两种硬情况下产生（见判据 AU 边界 3），其余放行给组合器试。
         """
         起点, 目标 = 望["起点"], 望["目标"]
-        # 预演必须和 compose 看同一批片段：compose 先按 feature 过滤，再跨域放宽。
-        # 之前这里直接用全库，会出现「问说走 A、切去走 B」——真实任务第 1 轮已抓到这个分歧。
+        # 与 compose 共用 _选池：同一批片段、同一套自检排除、同一套调制。
+        # 之前这里自己拿全库，且不传调制，出现「问说走 A、切去走 B」——真实任务抓到过。
         功能 = 望.get("功能") or ""
-        池 = [f for f in pool if not 功能 or 功能 in (f.get("feature") or "")]
+        池, 全量 = self.exp._选池(功能, False, 调制, 含码=False)
         链, 原因 = None, ""
         try:
             链, 原因 = self.exp._chain(池, need, 起点, 目标, max_len, None)
-            if not 链:   # 与 compose 的跨域放宽一致：按 feature 不通时放开全库
-                放宽, _ = self.exp._chain(pool, need, 起点, 目标, max_len, None)
+            if not 链 and 允许放宽:   # 与 compose 的 assoc 放宽一致
+                放宽, _ = self.exp._chain(全量, need, 起点, 目标, max_len, None)
                 if 放宽:
                     链, 原因 = 放宽, "按功能未通，跨域放宽后接通"
         except Exception as exc:
             链, 原因 = None, str(exc)
         回路 = {"通": bool(链), "预演链": [f.get("name") for f in (链 or [])],
-                "上限": max_len if max_len else "不限", "原因": 原因, "同池": len(池)}
+                "上限": max_len if max_len else "不限", "原因": 原因,
+                "同池": len(池), "放宽": bool(允许放宽)}
         入 = {x["名称"] for x in 闻["内部"]}
         出 = {x["名称"] for x in 闻["外部"] if x.get("名称")}
         交叉 = {"内部数": len(入), "外部数": len(出),
@@ -770,13 +771,13 @@ class 场域编程会话:
             外部支持 = self._外部支持度([f"{f['name']} {f['need']}" for f in pool], 外部候选)
             内部候选 = self._内部候选(pool, 查询文本, 外部支持, α, 功能)
             闻 = self._闻(内部候选, 外部候选)
-            问 = self._问(望, 闻, pool, need, max_len)
+            问 = self._问(望, 闻, need, max_len, 调制, bool(联想))
             if 澄清:   # 对方的回答不是干扰，是修正「问」的方向
                 答 = str(澄清)[:500]
                 改 = self._解析澄清(答)
                 if 改:   # 说清了起终点，就按对方说的重算，不是只贴在复述后面
                     望.update({k: v for k, v in 改.items() if k in ("起点", "目标")})
-                    问 = self._问(望, 闻, pool, need, max_len)
+                    问 = self._问(望, 闻, need, max_len, 调制, bool(联想))
                     if "起点" in 改:
                         起点 = 改["起点"]
                     if "目标" in 改:

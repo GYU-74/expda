@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、expbook 上游 35/35。</p><h3>场域编程.py（1073 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、expbook 上游 35/35。</p><h3>场域编程.py（1074 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -551,27 +551,28 @@ class 场域编程会话:
                 出[键] = m.group(1)
         return 出
 
-    def _问(self, 望, 闻, pool, need, max_len):
+    def _问(self, 望, 闻, need, max_len, 调制=None, 允许放宽=True):
         &quot;&quot;&quot;问：查回路、交叉对比、把缺的东西问回去。
 
         待问只在两种硬情况下产生（见判据 AU 边界 3），其余放行给组合器试。
         &quot;&quot;&quot;
         起点, 目标 = 望[&quot;起点&quot;], 望[&quot;目标&quot;]
-        # 预演必须和 compose 看同一批片段：compose 先按 feature 过滤，再跨域放宽。
-        # 之前这里直接用全库，会出现「问说走 A、切去走 B」——真实任务第 1 轮已抓到这个分歧。
+        # 与 compose 共用 _选池：同一批片段、同一套自检排除、同一套调制。
+        # 之前这里自己拿全库，且不传调制，出现「问说走 A、切去走 B」——真实任务抓到过。
         功能 = 望.get(&quot;功能&quot;) or &quot;&quot;
-        池 = [f for f in pool if not 功能 or 功能 in (f.get(&quot;feature&quot;) or &quot;&quot;)]
+        池, 全量 = self.exp._选池(功能, False, 调制, 含码=False)
         链, 原因 = None, &quot;&quot;
         try:
             链, 原因 = self.exp._chain(池, need, 起点, 目标, max_len, None)
-            if not 链:   # 与 compose 的跨域放宽一致：按 feature 不通时放开全库
-                放宽, _ = self.exp._chain(pool, need, 起点, 目标, max_len, None)
+            if not 链 and 允许放宽:   # 与 compose 的 assoc 放宽一致
+                放宽, _ = self.exp._chain(全量, need, 起点, 目标, max_len, None)
                 if 放宽:
                     链, 原因 = 放宽, &quot;按功能未通，跨域放宽后接通&quot;
         except Exception as exc:
             链, 原因 = None, str(exc)
         回路 = {&quot;通&quot;: bool(链), &quot;预演链&quot;: [f.get(&quot;name&quot;) for f in (链 or [])],
-                &quot;上限&quot;: max_len if max_len else &quot;不限&quot;, &quot;原因&quot;: 原因, &quot;同池&quot;: len(池)}
+                &quot;上限&quot;: max_len if max_len else &quot;不限&quot;, &quot;原因&quot;: 原因,
+                &quot;同池&quot;: len(池), &quot;放宽&quot;: bool(允许放宽)}
         入 = {x[&quot;名称&quot;] for x in 闻[&quot;内部&quot;]}
         出 = {x[&quot;名称&quot;] for x in 闻[&quot;外部&quot;] if x.get(&quot;名称&quot;)}
         交叉 = {&quot;内部数&quot;: len(入), &quot;外部数&quot;: len(出),
@@ -770,13 +771,13 @@ class 场域编程会话:
             外部支持 = self._外部支持度([f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot; for f in pool], 外部候选)
             内部候选 = self._内部候选(pool, 查询文本, 外部支持, α, 功能)
             闻 = self._闻(内部候选, 外部候选)
-            问 = self._问(望, 闻, pool, need, max_len)
+            问 = self._问(望, 闻, need, max_len, 调制, bool(联想))
             if 澄清:   # 对方的回答不是干扰，是修正「问」的方向
                 答 = str(澄清)[:500]
                 改 = self._解析澄清(答)
                 if 改:   # 说清了起终点，就按对方说的重算，不是只贴在复述后面
                     望.update({k: v for k, v in 改.items() if k in (&quot;起点&quot;, &quot;目标&quot;)})
-                    问 = self._问(望, 闻, pool, need, max_len)
+                    问 = self._问(望, 闻, need, max_len, 调制, bool(联想))
                     if &quot;起点&quot; in 改:
                         起点 = 改[&quot;起点&quot;]
                     if &quot;目标&quot; in 改:
@@ -1071,7 +1072,7 @@ for _名, _成员 in list(vars(场域编程会话).items()):
         continue
     setattr(场域编程会话, _名, _归位(_成员))
 del _名, _成员
-</pre><h3>expbook.py（1750 行）</h3><pre>#!/usr/bin/env python3
+</pre><h3>expbook.py（1760 行）</h3><pre>#!/usr/bin/env python3
 # expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
 # 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
 # 设计给小模型当扩展命令调用，所有子命令支持 --json。
@@ -2372,6 +2373,19 @@ def _assemble(chain):
     return &quot;\n&quot;.join(lines) + &quot;\n&quot;, names
 
 
+def _选池(feature=&quot;&quot;, allow_unprobed=False, weights=None, 含码=True):
+    &quot;&quot;&quot;compose 与四诊预演共用的选池：同一批片段、同一套过滤、同一套权重。
+
+    预演与实际分属两条代码路径，各写一套筛选就会漂移（真实任务已抓到过一次）。
+    两边都调这里：自检失败的排除、feature 过滤、调制展开，一处定义。
+    &quot;&quot;&quot;
+    allf = [f for f in frag(含码=含码) if allow_unprobed or f[&quot;probed&quot;] != 2]
+    if weights:
+        allf = [{**f, &quot;_weight&quot;: float(weights.get(f[&quot;id&quot;], 1.0))} for f in allf]
+    pool = [f for f in allf if not feature or feature in (f[&quot;feature&quot;] or &quot;&quot;)]
+    return pool, allf
+
+
 def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=None, allow_unprobed=False,
             asserts=(), expect=0, reps=1, timeout=60, as_json=False, inp=&quot;&quot;, assoc=True,
             weights=None):
@@ -2380,11 +2394,8 @@ def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=
         print(&quot;compose 需要 --need（一句话说清要干什么）&quot;); return 2
     if not asserts:
         print(&quot;compose 需要至少一条 --assert：没有断言的组合只能算未验证，不得输出&quot;); return 2
-    allf = [f for f in frag() if allow_unprobed or f[&quot;probed&quot;] != 2]
-    if weights:
-        allf = [{**f, &quot;_weight&quot;: float(weights.get(f[&quot;id&quot;], 1.0))} for f in allf]
+    pool, allf = _选池(feature, allow_unprobed, weights)
     bad = [f for f in frag() if f[&quot;probed&quot;] == 2] if not allow_unprobed else []
-    pool = [f for f in allf if not feature or feature in (f[&quot;feature&quot;] or &quot;&quot;)]
     if not pool:
         print(&quot;片段库为空（或自检失败的片段已被排除）：先用 frag add 登记&quot;); return 1
     chain, why = _chain(pool, need, start, goal, max_len)
@@ -5474,6 +5485,76 @@ v1|源=MZP2双层样例.家语:9498518f8eb3|工具=编码器_b2135.elf:b21353057
 它**不证明**编码器本身无缺陷，也不证明 MZP2 格式设计正确——家档原话就是「FULL 只对声明范围有效」。
 所以 `FILED` 不是「可信」，只是「这段话说得清、算得回」。
 
+</pre><h3>判据_场域预演同参.md</h3><pre># 判据 BA：预演与 compose 三处必须同参
+
+## 一、由来
+
+AZ 只修了「按 feature 过滤」一处。复查又找出三处，其中第三处是实质性的：
+
+| # | 项 | compose | `_问`（修前） | 后果 |
+|---|---|---|---|---|
+| 1 | 自检失败片段 | 排除 `probed==2` | 不排除 | 预演可能走一条执行不会走的片段 |
+| 2 | 跨域放宽 | 仅 `assoc=True` 时放宽 | **无条件**放宽 | 关掉联想时，预演说通、实际拒绝 |
+| 3 | 调制（`_weight`） | 传 `weights`，`_frag_score` 乘它 | **不传** | **权重完全没参与预演排序** |
+
+第 3 条最严重：`_frag_score` 是 `base * _weight`，预演拿的是裸 1.0，
+执行拿的是真实调制——两边的排序依据根本不同。
+
+## 二、改法：一处定义，两边共用
+
+新增 `expbook._选池(feature, allow_unprobed, weights, 含码)`：
+自检排除 → 调制展开 → feature 过滤，一次做完。`compose` 与 `_问` 都调它。
+
+`_问` 签名改为 `_问(望, 闻, need, max_len, 调制=None, 允许放宽=True)`，
+内部 `_选池(望.功能, False, 调制, 含码=False)`；只有 `允许放宽` 时才回全库再找。
+
+`含码=False` 只省读取，不改变片段集合——`_chain` 只用 fin/fout/source/id/name/probed。
+
+## 三、预注册判据（4 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| BA1 | 自检失败排除 | 造 `probed=2` 片段作为唯一中间件 → 预演不对它开口；`同池` 数不含它 |
+| BA2 | 不放宽即不放行 | `联想=False` 且 feature 内不通 → 预演「不通」，实际也拒绝（原因含无类型链） |
+| BA3 | 调制进预演 | 同一需求两组调制：预演链各等于「用同参 `_chain` 算出的链」，且两组链不同 |
+| BA4 | 不回归 | 十八套既有判据全过 |
+
+## 四、边界
+
+1. 两边仍各调一次 `_选池`（各查一次库）。同一轮内无写入，集合一致；
+   跨轮写入时以各自调用时刻为准，不做快照。
+2. `含码=False` 只对预演生效；compose 仍取全码，因为组装要代码。
+
+## 五、实测回执
+
+4/4 全过。
+
+| 编号 | 实测 |
+|---|---|
+| BA1 | 把「按逗号拆列」打成 `probed=2` → 不进池（5→4）、不进预演、不进实际；实际改走「统计日志行与告警」 |
+| BA2 | `联想=False` + 不存在领域 → 预演「不通」、`放宽 False`、状态「待问」——**不会预演说通、实际拒绝** |
+| BA3a | 同槽双候选（按分号拆列 / 按逗号拆列）：不压时走「按分号拆列」，归零后改走「按逗号拆列」 |
+| BA3b | 真实调制下 `预演链 == 实际链` 逐段相等 |
+
+**BA3a 是这轮的关键证据**：
+
+```
+同槽      [&#x27;按分号拆列&#x27;, &#x27;按逗号拆列&#x27;]
+不压链    读文本并按行拆分 → 按分号拆列 → 统计行列数 → 输出 JSON
+归零后    读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON
+```
+
+调制动能改变预演选链，说明 `_weight` 真的进了预演——修前它根本没传。
+
+全量回归：场域 19 套 171 项 + 上游 35 项 = **206 项全过**；真实任务两轮均「已验证」。
+
+### 两次失败的测试构造（记录，非产品问题）
+
+1. 首版把起点片段「读文本并按行拆分」压低——它是**唯一带 source** 的起点，
+   压了也没别的可选，链当然不变。
+2. 二版压「按逗号拆列」到 0.2、再到 0.0 仍不变——它是该槽位的**唯一填充者**，
+   被「唯一放行」规则（元片段必需）保留。权重归零也淘汰不掉唯一填充者，这是设计如此。
+   最终改为造同槽第二候选，才测出权重的取舍作用。
 </pre><h3>判据_场域预演同池.md</h3><pre># 判据 AZ：预演与执行必须看同一批片段
 
 ## 一、由来（真实任务跑出来的，不是我想出来的）

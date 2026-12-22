@@ -781,8 +781,175 @@ class 场域编程会话:
         rows.sort(key=lambda r: (-float(r.get("权重", 0.0)), r["名称"], r["sha256"]))
         return {"总数": len(rows), "前10": rows[:10]}
 
+    def _多链(self, memo, need, asserts, 子需求, 功能, 目标, 起点, max_len,
+              pool, 调制, 时钟, input_path, 联想, α, 外部候选, 支持表):
+        """一份需求里两件独立的事：各走一条链，逐条预跑到产出，再合并验断言（判据 BO）。
+
+        并列关系由调用方显式给（子需求），不从中文里猜「并且/同时」——猜并列就是猜意图。
+        任一条不通则整轮不执行：不许「先跑通的那条先干」，那会产出半成品。
+        断言验的是合并后的结果，不是各子链的中间产物；记账也只认合并结果。
+        """
+
+        def _拒(原因):
+            memo["状态"] = "已拒绝"
+            self._动作("多链", 原因, False)
+            self._save_state()
+            return self._响应("已拒绝", {"verdict": "unverified", "fragments": [],
+                                        "chain": [], "reason": 原因, "gates": []}, memo)
+
+        子 = [str(x).strip() for x in (子需求 or [])]
+        if not (2 <= len(子) <= 5) or any(not x for x in 子):
+            return _拒("子需求必须是 2–5 条非空字符串（显式给出并列项，不由系统猜）")
+
+        链s, 不通 = [], []
+        for k, 子k in enumerate(子, 1):
+            望k = self._望(子k, asserts, 功能, 目标, 起点)
+            内部k = self._内部候选(pool, 子k + " " + " ".join(asserts), 支持表, α, 功能)
+            闻k = self._闻(内部k, 外部候选)
+            问k = self._问(望k, 闻k, 子k, max_len, 调制, bool(联想), 时钟, input_path)
+            路 = 问k.get("回路") or {}
+            链k = 路.get("修正链") or []
+            链s.append(链k)
+            if not 路.get("通") or not 链k:
+                不通.append({"第几条": k, "子需求": 子k[:80],
+                             "原因": 路.get("原因") or "没有从起点到目标的类型链"})
+        if 不通:
+            原因 = "；".join("第 %d 条「%s」不通：%s"
+                            % (x["第几条"], x["子需求"], x["原因"]) for x in 不通)
+            memo["状态"] = "待问"
+            memo["多链"] = {"子需求": 子, "不通": 不通}
+            self._动作("多链预演", 原因, False)
+            self._save_state()
+            return self._响应("待问", {"verdict": "unverified", "fragments": [], "chain": [],
+                                      "reason": 原因, "gates": []}, memo)
+
+        # 逐条预跑到产出：只补链上片段的渲染层（框架层无 code）
+        码 = self.exp.frag_码([f["id"] for 链k in 链s for f in 链k])
+        产出s, 步级s = [], []
+        for k, 链k in enumerate(链s, 1):
+            记录, 值 = self.exp.步级校验(
+                [{**f, "code": 码.get(f["id"], "")} for f in 链k],
+                input_path, 返回产出=True)
+            坏 = [r for r in 记录 if r.get("通过") is False]
+            步级s.append({"第几条": k, "记录": 记录})
+            if 坏:
+                不通.append({"第几条": k, "段": 坏[0].get("段"), "名称": 坏[0].get("名称"),
+                             "原因": "第 %d 段预跑断了：%s"
+                                     % (坏[0].get("段"), 坏[0].get("错误"))})
+            elif 值 is None:
+                不通.append({"第几条": k, "原因": "预跑没拿到产出（末段是顶层语句片段或断过）"})
+            产出s.append(值)
+        if 不通:
+            原因 = "；".join("第 %d 条%s" % (x["第几条"], x["原因"]) for x in 不通)
+            memo["状态"] = "待问"
+            memo["多链"] = {"子需求": 子, "不通": 不通, "步级": 步级s}
+            self._动作("多链预跑", 原因, False)
+            self._save_state()
+            return self._响应("待问", {"verdict": "unverified", "fragments": [], "chain": [],
+                                      "reason": 原因, "gates": []}, memo)
+
+        # 合并：只有三种形态，且键冲突必须报错，不许后者覆盖前者
+        def _解(v):
+            """子链走到 str 多半是 JSON 文本；能解就按解出来的形态合并，解不动保持原样。"""
+            if isinstance(v, str):
+                try:
+                    return json.loads(v)
+                except Exception:
+                    return v
+            return v
+
+        产出s = [_解(v) for v in 产出s]
+        if all(isinstance(v, dict) for v in 产出s):
+            冲突, 见过 = [], set()
+            for v in 产出s:
+                for kk in v:
+                    if kk in 见过:
+                        if kk not in 冲突:
+                            冲突.append(kk)
+                    else:
+                        见过.add(kk)
+            合 = {}
+            for v in 产出s:
+                合.update(v)
+            if 冲突:
+                return _拒("子链结果有同名键 %s：合并会覆盖，拒绝静默改数" % "、".join(冲突))
+            形态 = "dict 合并"
+        elif all(isinstance(v, list) for v in 产出s):
+            合 = [x for v in 产出s for x in v]
+            形态 = "list 拼接"
+        else:
+            return _拒("子链产出类型不一致（%s）：只支持全 dict 合并或全 list 拼接，不强拼"
+                       % " / ".join(type(v).__name__ for v in 产出s))
+
+        text = 合 if isinstance(合, str) else json.dumps(合, ensure_ascii=False)
+        gates = []
+        for spec in asserts:
+            ok, 说明 = self.exp._断言(spec, 0, text)
+            gates.append({"断言": spec, "过": ok, "说明": 说明})
+        verdict = "verified" if gates and all(g["过"] for g in gates) else "failed"
+        status = "已验证" if verdict == "verified" else "失败"
+
+        # 片段：所有子链并集，保序去重
+        fragments, seen = [], set()
+        for 链k in 链s:
+            for f in 链k:
+                if f["id"] not in seen:
+                    seen.add(f["id"])
+                    fragments.append(f)
+
+        changes = {}
+        if not self.state.get("衰减关闭"):
+            self.state["衰减游标"] = int(self.state.get("衰减游标", 0)) + 1
+        本轮 = int(self.state.get("衰减游标", 0))
+        for frag in fragments:
+            fid = frag["id"]
+            old = float(self.state["权"].get(fid, 1.0))
+            经验 = self.state["经验"].setdefault(fid, {"成功": 0, "失败": 0})
+            经验["成功" if verdict == "verified" else "失败"] += 1
+            new = round(max(权下限, min(权上限,
+                                       1.0 + 权增益 * math.log1p(经验["成功"])
+                                       - 0.2 * 经验["失败"])), 3)
+            self.state["权"][fid] = new
+            changes[fid] = [round(old, 3), round(new, 3)]
+            self.exp.assoc_note(need, fid,
+                                "事件成功" if verdict == "verified" else "事件失败", tick=本轮)
+            题账 = self.state.setdefault("题和", {})
+            格 = 题账.setdefault("场域:%s:%s" % (功能, fid), [0, 0])
+            格[0 if verdict == "verified" else 1] += 1
+        链id = [f["id"] for f in fragments]
+        for a, b in zip(链id, 链id[1:]):
+            self.exp.edge_add(a, b, 边加 if verdict == "verified" else -边减)
+
+        self.state["策略账"].append({
+            "时间": int(time.time()), "需求": need[:200], "结果": status,
+            "片段": 链id, "多链": {"子需求": 子, "形态": 形态},
+            "片段权变化": changes})
+        self.state["策略账"] = self.state["策略账"][-策略账上限:]
+        批, 事件 = [], []
+        for frag in fragments:
+            fid = frag["id"]
+            批.append({"文": "场域动作验证成功" if verdict == "verified" else "场域动作验证失败",
+                       "题": f"场域验证:{fid}", "极": 1 if verdict == "verified" else -1,
+                       "源": "真", "权": 1.0})
+            事件.append({"时间": int(time.time()), "需求": need[:500], "片段": fid,
+                         "结果": status, "验证权": self.state["权"].get(fid, 1.0)})
+        if 批:
+            self._引擎拍(批, 事件)
+        raw = {"verdict": verdict, "fragments": fragments,
+               "chain": [f.get("name") for f in fragments],
+               "gates": gates, "reason": "；".join(g["说明"] for g in gates),
+               "多链": {"子需求": 子, "形态": 形态, "步级": 步级s}}
+        memo.update({"状态": status, "片段": fragments, "权重变化": changes,
+                     "多链": raw["多链"]})
+        self._动作("多链合并", "；".join("%d)%s" % (k, "→".join(f.get("name") for f in 链k))
+                                    for k, 链k in enumerate(链s, 1)))
+        self._动作("验证", "%s：%s" % (status, raw["reason"]), verdict == "verified")
+        self._save_state()
+        self._迁移证据()
+        return self._响应(status, raw, memo)
+
     def 执行(self, 需求, 断言, 输入="", 资料=None, 功能="代码/表格", 目标="str",
-             起点="any", 最长链=None, 联想=True, 澄清=None, 续跑=False):
+             起点="any", 最长链=None, 联想=True, 澄清=None, 续跑=False, 子需求=None):
         need = str(需求 or "").strip()
         if not need or len(need) > 4000:
             raise ValueError("需求必须为 1–4000 字符")
@@ -878,6 +1045,10 @@ class 场域编程会话:
                             f"首选 {闻['首选']['名称'] if 闻['首选'] else '无'}")
             self._动作("问", f"回路{'通' if 问['回路']['通'] else '不通'}；待问 {len(问['待问'])} 条",
                        not 问["待问"])
+            if 子需求:   # 判据 BO：并列项各自成链。主需求只作记账名，不要求它本身走得通——
+                # 「统计行列，并且预测下月销量」整体本来就不该有一条类型链。
+                return self._多链(memo, need, asserts, 子需求, 功能, 目标, 起点, max_len,
+                                  pool, 调制, 时钟, input_path, 联想, α, 外部候选, 外部支持)
             if not 切["执行"]:
                 memo["状态"] = "待问"
                 memo["四诊"] = {"望": 望, "闻": 闻, "问": 问, "切": 切}

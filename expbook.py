@@ -1386,12 +1386,15 @@ def _选池(feature="", allow_unprobed=False, weights=None, 含码=True):
     return pool, allf
 
 
-def 步级校验(chain, 输入="", 上限=8):
+def 步级校验(chain, 输入="", 上限=8, 返回产出=False):
     """逐段独立执行，定位到第几段断掉——不是等整链跑完才判。
 
     单模型自我反思有天花板（复旦 Two-Player 那篇：审问者与被审者同分布），
     所以这里不靠模型自评，靠真跑：首段用 source 表达式 + 输入文件，后续段吃上一段产出。
     取不到可调用函数（纯顶层语句的片段）标「跳过」，不当失败；一旦某段抛错即停并报段号。
+
+    `返回产出=True` 时返回 `(记录, 末值)`，供多链合并取各子链结果（判据 BO）。
+    末值只在「整链跑完且未失败」时有意义；中途断了或末段跳过则给 None，不拿半截冒充结果。
     """
     import ast as _ast
     出, v = [], None
@@ -1440,7 +1443,12 @@ def 步级校验(chain, 输入="", 上限=8):
             出.append(rec)
             break
         出.append(rec)
-    return 出
+    if not 返回产出:
+        return 出
+    # 只有整链没断、且末段真跑过，末值才算数
+    断过 = any(r.get("通过") is False for r in 出)
+    末段跑过 = bool(出) and 出[-1].get("通过") is not False and not 出[-1].get("跳过")
+    return 出, (v if (末段跑过 and not 断过) else None)
 
 
 def 重规划(chain, pool, need="", 输入="", 上限=3):

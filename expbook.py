@@ -1315,6 +1315,63 @@ def _选池(feature="", allow_unprobed=False, weights=None, 含码=True):
     return pool, allf
 
 
+def 步级校验(chain, 输入="", 上限=8):
+    """逐段独立执行，定位到第几段断掉——不是等整链跑完才判。
+
+    单模型自我反思有天花板（复旦 Two-Player 那篇：审问者与被审者同分布），
+    所以这里不靠模型自评，靠真跑：首段用 source 表达式 + 输入文件，后续段吃上一段产出。
+    取不到可调用函数（纯顶层语句的片段）标「跳过」，不当失败；一旦某段抛错即停并报段号。
+    """
+    import ast as _ast
+    出, v = [], None
+    for i, f in enumerate(chain[:max(1, int(上限))], 1):
+        rec = {"段": i, "名称": f.get("name"), "fin": f.get("fin"), "fout": f.get("fout")}
+        ns = {}
+        code = f.get("code") or ""
+        try:
+            exec(code, ns)
+        except Exception as e:
+            rec.update({"通过": False, "错误": "登记代码无法载入：%s: %s" % (type(e).__name__, e)})
+            出.append(rec)
+            break
+        函数 = None
+        try:
+            名s = [n.name for n in _ast.parse(code).body if isinstance(n, _ast.FunctionDef)]
+            if 名s:
+                函数 = ns.get(名s[-1])
+        except Exception:
+            函数 = None
+        if not callable(函数):
+            rec.update({"通过": None, "跳过": "无可调用函数（顶层语句片段）"})
+            出.append(rec)
+            continue
+        try:
+            if i == 1:
+                src = (f.get("source") or "").strip()
+                if not src:
+                    rec.update({"通过": None, "跳过": "首段无 source 表达式"})
+                    出.append(rec)
+                    continue
+                旧 = sys.argv[:]
+                sys.argv = [sys.argv[0]] + ([输入] if 输入 else [])
+                try:
+                    v = eval(src, ns)
+                finally:
+                    sys.argv = 旧
+            elif v is None:
+                rec.update({"通过": None, "跳过": "上游无产出，无法续接"})
+                出.append(rec)
+                continue
+            v = 函数(v)
+            rec.update({"通过": True, "输出类型": type(v).__name__, "摘要": str(v)[:80]})
+        except Exception as e:
+            rec.update({"通过": False, "错误": "%s: %s" % (type(e).__name__, e)})
+            出.append(rec)
+            break
+        出.append(rec)
+    return 出
+
+
 def compose(feature, need, goal="str", start="any", max_len=None, allow_unprobed=False,
             asserts=(), expect=0, reps=1, timeout=60, as_json=False, inp="", assoc=True,
             weights=None, 时钟=None):

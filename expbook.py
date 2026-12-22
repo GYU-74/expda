@@ -1183,7 +1183,10 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
         #    不允许它给多绕的段加分——否则历史共现会把清洗任务也拉回「输出 JSON」老路。
         Lmax = max(L for _, L, _ in 完链)
         最短 = min(len(p) for p, L, _ in 完链 if L == Lmax)
-        竞争 = [(p, L, H) for p, L, H in 完链 if len(p) == 最短 and L >= Lmax - 仲裁带宽]
+        # L 是整数词元计数，不是连续基分：旧代码把基分的 ±3 带宽套到 L 上，结果真实任务里
+        # 「按地区」L=8 输给「按月份」L=5（历史共现反超语义更贴的链）。带宽收到 2，正好两侧：
+        # 差 3 必须不翻；差 2（求行最大值 3 / 求行平均值 1）仍允许联想翻转（X3）。
+        竞争 = [(p, L, H) for p, L, H in 完链 if len(p) == 最短 and L >= Lmax - 2]
         竞争.sort(key=lambda x: -(x[1] + x[2]))
         return 竞争[0][0], ""
     if 计步[0] > 预算:

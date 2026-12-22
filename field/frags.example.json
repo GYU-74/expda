@@ -71,5 +71,32 @@
     "fout": "str",
     "probe": "['a', 'b']",
     "code": "import json\n\n\ndef emit_list(obj: list[str]) -> str:\n    return json.dumps(obj, ensure_ascii=False)\n"
+  },
+  {
+    "feature": "代码/表格",
+    "name": "按月份汇总金额",
+    "need": "按月份汇总金额 按月 分组 汇总",
+    "fin": "list[list[str]]",
+    "fout": "dict",
+    "probe": "[['地区', '月份', '金额'], ['东', '1', '10'], ['东', '2', '20']]",
+    "code": "def group_month(rows: list[list[str]]) -> dict:\n    out = {}\n    for row in rows[1:]:\n        if len(row) >= 3:\n            out[row[1]] = out.get(row[1], 0) + int(row[2])\n    return out\n"
+  },
+  {
+    "feature": "代码/表格",
+    "name": "取金额列最大值",
+    "need": "取金额列最大值 最大值 金额 列",
+    "fin": "list[list[str]]",
+    "fout": "dict",
+    "probe": "[['地区', '月份', '金额'], ['东', '1', '10'], ['南', '2', '20']]",
+    "code": "def max_amount(rows: list[list[str]]) -> dict:\n    vals = [int(r[2]) for r in rows[1:] if len(r) >= 3]\n    return {\"max\": max(vals) if vals else 0}\n"
+  },
+  {
+    "feature": "代码/表格",
+    "name": "转成 Markdown 表格",
+    "need": "转成 markdown 表格 文本 输出",
+    "fin": "list[list[str]]",
+    "fout": "str",
+    "probe": "[['地区', '金额'], ['东', '10']]",
+    "code": "def to_markdown(rows: list[list[str]]) -> str:\n    return \"\\n\".join(\"| \" + \" | \".join(r) + \" |\" for r in rows)\n"
   }
 ]

@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、类型归一 5/5、时钟传参 4/4、expbook 上游 35/35。</p><h3>场域编程.py（1074 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、类型归一 5/5、时钟传参 4/4、步级校验 6/6、同义词表 4/4、真实扩样 5/5、失败重规划 6/6、权重增长 7/7、复现 6/6、无意识公式 6/6、扩样二 5/5、expbook 上游 35/35。</p><h3>场域编程.py（1163 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -36,6 +36,8 @@ _字块式 = re.compile(r&quot;[A-Za-z0-9_]+|[\u4e00-\u9fff]+&quot;)
 扩散系数 = 0.5          # 预注册：邻域强度对排序的贡献权重，未标定
 边加, 边减 = 0.10, 0.05  # 预注册：共现边权步长
 结晶阈 = 3              # 预注册：同一链成功多少次后结晶成件
+权下限, 权上限 = 0.2, 4.0   # 判据 BI：下限不变，上限从 2.0 放宽——不早封顶
+权增益 = 0.4            # 判据 BI：权 = 1 + 0.4×ln(1+成功) − 0.2×失败，边际递减
 
 
 # 望的类别规则：命中数最大者胜，同分按此处顺序取先者（判据 AU2）
@@ -139,6 +141,14 @@ class 场域编程会话:
         for 批 in self.state[&quot;引擎批&quot;]:
             self.yishi.外部拍(批)
         self._迁移证据()
+        新指纹 = self.指纹()
+        旧指纹 = (self.state.get(&quot;复现&quot;) or {}).get(&quot;代码&quot;) or {}
+        变 = sorted(k for k in 新指纹 if 旧指纹 and 旧指纹.get(k) != 新指纹[k])
+        self.state[&quot;复现&quot;] = {&quot;代码&quot;: 新指纹, &quot;指纹变化&quot;: 变,
+                             &quot;检查时间&quot;: int(time.time())}
+        if 变:
+            self._动作(&quot;指纹变化&quot;, &quot;；&quot;.join(变) + &quot;，行为可能不同于上一帧&quot;, False)
+        self._save_state()
 
     def _迁移证据(self):
         &quot;&quot;&quot;把题和/工作事件/联想/共现增量同步到统一证据边，返回本次写入条数。
@@ -184,7 +194,12 @@ class 场域编程会话:
         return n
 
     def _聚合权(self, fid):
-        &quot;&quot;&quot;从证据边聚合片段权：1.0 + 0.1×成功 − 0.2×失败，clamp 0.2–2.0。
+        &quot;&quot;&quot;从证据边聚合片段权：1.0 + 0.4×ln(1+成功) − 0.2×失败，clamp 0.2–4.0。
+
+        判据 BI：成功项改为对数增长——旧口径 1.0+0.1×成功 在 10 次成功即撞 2.0 天花板，
+        「成功 10 次」与「成功 100 次」在排序上完全一样，长期正确被压平。
+        对数下：10 次≈1.96（几乎等同旧口径）、100 次≈2.85、1000 次≈3.77，边际递减但不早封顶。
+        失败仍线性 −0.2：一次失败抵消多次成功的大部分增益，惩罚不被稀释。
 
         三道闸：证据态只认 FILED/FULL_RECONCILED；来源只认「题和」路；
         若边带锚，锚档缓存必须 = FILED（未登记或失效都不计，且绝不在此触发复算）。
@@ -202,7 +217,7 @@ class 场域编程会话:
                  if str(r[&quot;来源&quot;]).startswith(&quot;迁移:题和+&quot;) and float(r[&quot;权重&quot;]) &gt; 0)
         败 = sum(-float(r[&quot;权重&quot;]) for r in 权威
                  if str(r[&quot;来源&quot;]).startswith(&quot;迁移:题和-&quot;) and float(r[&quot;权重&quot;]) &lt; 0)
-        return round(max(0.2, min(2.0, 1.0 + 0.1 * 成 - 0.2 * 败)), 3)
+        return round(max(权下限, min(权上限, 1.0 + 权增益 * math.log1p(成) - 0.2 * 败)), 3)
 
     def _分层片段(self, 阈值=1.5):
         &quot;&quot;&quot;CAD 式 LOD：权重低的只拿框架，权重 ≥ 阈值才补渲染层（完整 code）。
@@ -255,8 +270,31 @@ class 场域编程会话:
         state.setdefault(&quot;结晶&quot;, {})
         state.setdefault(&quot;澄清账&quot;, [])
         state.setdefault(&quot;断点&quot;, None)
+        state.setdefault(&quot;进行中&quot;, None)     # 判据 BJ：一帧里「正在进行的自己」
+        state.setdefault(&quot;复现&quot;, {})         # 判据 BJ：代码指纹
         state.setdefault(&quot;迁移游标&quot;, {})
         return state
+
+    def 指纹(self):
+        &quot;&quot;&quot;两个执行体的 sha256。同文档配不同代码，长出来的是另一个东西（判据 BJ 边界 1）。&quot;&quot;&quot;
+        base = os.path.dirname(os.path.abspath(__file__))
+        出 = {}
+        for n in (&quot;场域编程.py&quot;, &quot;expbook.py&quot;):
+            p = os.path.join(base, n)
+            try:
+                with open(p, &quot;rb&quot;) as f:
+                    出[n] = hashlib.sha256(f.read()).hexdigest()[:16]
+            except OSError:
+                出[n] = None
+        return 出
+
+    def 恢复(self):
+        &quot;&quot;&quot;看上一帧有没有没闭合的动作。返回 None 表示干净收尾（判据 BJ2）。&quot;&quot;&quot;
+        if self.state.get(&quot;进行中&quot;):
+            return dict(self.state[&quot;进行中&quot;])
+        if self.state.get(&quot;断点&quot;):
+            return dict(self.state[&quot;断点&quot;])
+        return None
 
     def _save_state(self):
         tmp = self.state_path + &quot;.tmp&quot;
@@ -551,7 +589,7 @@ class 场域编程会话:
                 出[键] = m.group(1)
         return 出
 
-    def _问(self, 望, 闻, need, max_len, 调制=None, 允许放宽=True, 时钟=None):
+    def _问(self, 望, 闻, need, max_len, 调制=None, 允许放宽=True, 时钟=None, 输入=&quot;&quot;):
         &quot;&quot;&quot;问：查回路、交叉对比、把缺的东西问回去。
 
         待问只在两种硬情况下产生（见判据 AU 边界 3），其余放行给组合器试。
@@ -570,9 +608,19 @@ class 场域编程会话:
                     链, 原因 = 放宽, &quot;按功能未通，跨域放宽后接通&quot;
         except Exception as exc:
             链, 原因 = None, str(exc)
+        步级, 重试记 = [], []
+        if 链:   # 步级校验：逐段真跑，定位到第几段断，而不是等整链跑完再判
+            try:   # 判据 BH：断了先换同槽候选再试，换来的候选仍要真跑
+                链, 重试记 = self.exp.重规划(链, 全量, need, 输入)
+                码 = self.exp.frag_码([f[&quot;id&quot;] for f in 链 if not (f.get(&quot;code&quot;) or &quot;&quot;).strip()])
+                步级 = self.exp.步级校验(
+                    [{**f, &quot;code&quot;: (f.get(&quot;code&quot;) or &quot;&quot;).strip() or 码.get(f[&quot;id&quot;], &quot;&quot;)} for f in 链], 输入)
+            except Exception as exc:
+                步级 = [{&quot;段&quot;: 0, &quot;通过&quot;: False, &quot;错误&quot;: &quot;步级校验异常：%s&quot; % exc}]
         回路 = {&quot;通&quot;: bool(链), &quot;预演链&quot;: [f.get(&quot;name&quot;) for f in (链 or [])],
                 &quot;上限&quot;: max_len if max_len else &quot;不限&quot;, &quot;原因&quot;: 原因,
-                &quot;同池&quot;: len(池), &quot;放宽&quot;: bool(允许放宽)}
+                &quot;同池&quot;: len(池), &quot;放宽&quot;: bool(允许放宽), &quot;重规划&quot;: 重试记,
+                &quot;修正链&quot;: list(链 or [])}
         入 = {x[&quot;名称&quot;] for x in 闻[&quot;内部&quot;]}
         出 = {x[&quot;名称&quot;] for x in 闻[&quot;外部&quot;] if x.get(&quot;名称&quot;)}
         交叉 = {&quot;内部数&quot;: len(入), &quot;外部数&quot;: len(出),
@@ -601,7 +649,8 @@ class 场域编程会话:
                              &quot;问&quot;: &quot;从 %s 到 %s 在 %s 段内接不上；是不是缺了某类中间件？&quot;
                                    &quot;请说明要经过哪些步骤&quot;
                                    % (起点, 目标, max_len if max_len else &quot;不限&quot;)})
-        return {&quot;复述&quot;: 复述, &quot;回路&quot;: 回路, &quot;框架&quot;: 框架, &quot;交叉&quot;: 交叉, &quot;待问&quot;: 待问}
+        return {&quot;复述&quot;: 复述, &quot;回路&quot;: 回路, &quot;框架&quot;: 框架, &quot;交叉&quot;: 交叉,
+                &quot;步级&quot;: 步级, &quot;待问&quot;: 待问}
 
     def _切(self, 望, 闻, 问):
         &quot;&quot;&quot;切：给行动。问题没澄清就先把方案框架递过去，问一句「这样办行不行」。&quot;&quot;&quot;
@@ -615,8 +664,17 @@ class 场域编程会话:
             return {&quot;动作&quot;: &quot;确认&quot;, &quot;执行&quot;: False, &quot;交付&quot;: None,
                     &quot;话术&quot;: 话术, &quot;问题&quot;: [x[&quot;问&quot;] for x in 问[&quot;待问&quot;]]}
         链 = 问.get(&quot;回路&quot;, {}).get(&quot;预演链&quot;) or []
+        坏 = [x for x in (问.get(&quot;步级&quot;) or []) if x.get(&quot;通过&quot;) is False]
+        换 = [x for x in (问.get(&quot;回路&quot;, {}).get(&quot;重规划&quot;) or []) if x.get(&quot;换成&quot;)]
+        注 = &quot;&quot;
+        if 换:
+            注 = (&quot;；第 %d 段「%s」预跑断了，已换同槽「%s」再试&quot;
+                  % (换[-1][&quot;段&quot;], 换[-1][&quot;失败片段&quot;], 换[-1][&quot;换成&quot;]))
+        附 = (&quot;；但第 %d 段「%s」独立预跑就断了（%s）&quot;
+              % (坏[0][&quot;段&quot;], 坏[0].get(&quot;名称&quot;), str(坏[0].get(&quot;错误&quot;))[:60])) if 坏 else &quot;&quot;
         return {&quot;动作&quot;: &quot;执行&quot;, &quot;执行&quot;: True, &quot;交付&quot;: 闻[&quot;首选&quot;], &quot;问题&quot;: [],
-                &quot;话术&quot;: &quot;您是说：%s；方案已通（%s），我这就做&quot; % (复述, &quot; → &quot;.join(链))}
+                &quot;话术&quot;: &quot;您是说：%s；类型链能接（%s），我这就试%s%s&quot;
+                        % (复述, &quot; → &quot;.join(链), 注, 附)}
 
     def _外部检索(self, sources, 查询文本):
         &quot;&quot;&quot;外部检索：向量余弦 × 记忆权排序，去重后取前 3 条作策略组外部候选。&quot;&quot;&quot;
@@ -647,11 +705,13 @@ class 场域编程会话:
 
         相关度取双通道最大值：256 维特征哈希余弦 与 词元重合率（与组合器同一套 tok）。
         余弦在中文短查询上会归零，词元通道兜底；词元稀疏时余弦兜底。
-        唯一排序键是参与度 = 相关度 × 调制；调制 = clamp(片段权×(1+α×外部支持度), 0.2, 2.0)。
+        唯一排序键是参与度 = 相关度 × 调制；调制 = clamp(片段权×(1+α×外部支持度), 0.2, 权上限)。
+        判据 BI：调制上限必须跟着权上限一起放，否则权涨到 4.0、排序只感到 2.0，改了等于没改。
         &quot;&quot;&quot;
         if not pool:
             return []
-        文本表 = [f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot; for f in pool]
+        查询文本 = self.exp.归一词(查询文本)   # 判据 BF：同义词归一只在打分前，不改存储
+        文本表 = [self.exp.归一词(f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot;) for f in pool]
         余弦 = _余弦矩阵([查询文本], 文本表)[0]
         查询词 = self.exp.tok(查询文本)
         查询词数 = max(1, len(查询词))
@@ -664,7 +724,7 @@ class 场域编程会话:
             权 = float(self._聚合权(fid))
             词分 = len(查询词 &amp; self.exp.tok(文本)) / 查询词数
             相关度 = round(max(0.0, min(1.0, max(float(余), 词分))), 4)
-            调制 = round(max(0.2, min(2.0, 权 * (1 + α * float(支持)))), 4)
+            调制 = round(max(权下限, min(权上限, 权 * (1 + α * float(支持)))), 4)
             正, 负 = (题和.get(&quot;场域:%s:%s&quot; % (功能, fid)) or [0, 0]) if 功能 else (0, 0)
             情境 = round(int(正) / float(int(正) + int(负) + 1), 4)
             经验 = self.state[&quot;经验&quot;].get(fid, {})
@@ -722,7 +782,7 @@ class 场域编程会话:
         return {&quot;总数&quot;: len(rows), &quot;前10&quot;: rows[:10]}
 
     def 执行(self, 需求, 断言, 输入=&quot;&quot;, 资料=None, 功能=&quot;代码/表格&quot;, 目标=&quot;str&quot;,
-             起点=&quot;any&quot;, 最长链=None, 联想=True, 澄清=None):
+             起点=&quot;any&quot;, 最长链=None, 联想=True, 澄清=None, 续跑=False):
         need = str(需求 or &quot;&quot;).strip()
         if not need or len(need) &gt; 4000:
             raise ValueError(&quot;需求必须为 1–4000 字符&quot;)
@@ -744,6 +804,12 @@ class 场域编程会话:
             memo = {&quot;需求&quot;: need, &quot;断言&quot;: asserts,
                     &quot;输入&quot;: os.path.relpath(input_path, self.data_dir) if input_path else &quot;&quot;,
                     &quot;资料&quot;: self._公开资料(sources), &quot;状态&quot;: &quot;检索中&quot;}
+            # 判据 BJ：一帧从这里开始。断电/换窗口后靠它知道「刚才走到哪」
+            self.state[&quot;进行中&quot;] = {
+                &quot;时间&quot;: int(time.time()), &quot;需求&quot;: need[:500], &quot;断言&quot;: list(asserts),
+                &quot;输入&quot;: memo[&quot;输入&quot;], &quot;功能&quot;: 功能, &quot;目标&quot;: 目标, &quot;起点&quot;: 起点,
+                &quot;阶段&quot;: &quot;开始&quot;, &quot;链&quot;: [], &quot;指纹&quot;: (self.state.get(&quot;复现&quot;) or {}).get(&quot;代码&quot;) or {}}
+            self._save_state()
             self.state[&quot;最近备忘&quot;] = memo
             self._动作(&quot;分解&quot;, need)
             if self._打断.is_set():   # 随时可打断：还没动手就先停
@@ -772,13 +838,13 @@ class 场域编程会话:
             内部候选 = self._内部候选(pool, 查询文本, 外部支持, α, 功能)
             闻 = self._闻(内部候选, 外部候选)
             时钟 = int(self.state.get(&quot;衰减游标&quot;, 0))
-            问 = self._问(望, 闻, need, max_len, 调制, bool(联想), 时钟)
+            问 = self._问(望, 闻, need, max_len, 调制, bool(联想), 时钟, input_path)
             if 澄清:   # 对方的回答不是干扰，是修正「问」的方向
                 答 = str(澄清)[:500]
                 改 = self._解析澄清(答)
                 if 改:   # 说清了起终点，就按对方说的重算，不是只贴在复述后面
                     望.update({k: v for k, v in 改.items() if k in (&quot;起点&quot;, &quot;目标&quot;)})
-                    问 = self._问(望, 闻, need, max_len, 调制, bool(联想), 时钟)
+                    问 = self._问(望, 闻, need, max_len, 调制, bool(联想), 时钟, input_path)
                     if &quot;起点&quot; in 改:
                         起点 = 改[&quot;起点&quot;]
                     if &quot;目标&quot; in 改:
@@ -797,6 +863,14 @@ class 场域编程会话:
                 self._动作(&quot;澄清入问&quot;, 答 + (&quot;（已改正 %s）&quot; % 改 if 改 else &quot;&quot;))
             切 = self._切(望, 闻, 问)
             memo[&quot;四诊&quot;] = {&quot;望&quot;: 望, &quot;闻&quot;: 闻, &quot;问&quot;: 问, &quot;切&quot;: 切}
+            帧 = self.state.get(&quot;进行中&quot;) or {}
+            if 帧:
+                帧.update({&quot;阶段&quot;: &quot;四诊完成&quot;,
+                           &quot;链&quot;: [f[&quot;id&quot;] for f in (问.get(&quot;回路&quot;, {}).get(&quot;修正链&quot;) or [])],
+                           &quot;复述&quot;: 问.get(&quot;复述&quot;, {}).get(&quot;您是说&quot;, &quot;&quot;),
+                           &quot;重规划&quot;: 问.get(&quot;回路&quot;, {}).get(&quot;重规划&quot;) or []})
+                self.state[&quot;进行中&quot;] = 帧
+                self._save_state()
             if self._打断.is_set():   # 四诊做完、动手之前，仍可叫停
                 return self._被叫停(memo, need)
             self._动作(&quot;望&quot;, f&quot;{望[&#x27;类别&#x27;]}：{望[&#x27;命中词&#x27;]}&quot;)
@@ -821,10 +895,19 @@ class 场域编程会话:
                                           &quot;gates&quot;: [], &quot;reason&quot;: &quot;；&quot;.join(切[&quot;问题&quot;])}, memo)
             try:
                 stream = io.StringIO()
+                # 判据 BJ3：续跑就用帧里记下的那条链，不重新检索——否则只是「再做一遍」
+                续链 = None
+                if 续跑:
+                    帧记 = self.state.get(&quot;进行中&quot;) or {}
+                    ids = 帧记.get(&quot;链&quot;) or []
+                    if ids:
+                        按id = {f[&quot;id&quot;]: f for f in self.exp.frag()}
+                        续链 = [按id[i] for i in ids if i in 按id] or None
+                固定 = 续链 or (问.get(&quot;回路&quot;, {}).get(&quot;修正链&quot;) or None)
                 with contextlib.redirect_stdout(stream):
                     self.exp.compose(功能, need, 目标, 起点, max_len, False,
                                      asserts, 0, 1, 60, True, input_path,
-                                     bool(联想), 调制, 时钟)
+                                     bool(联想), 调制, 时钟, 固定)
                 lines = [x for x in stream.getvalue().splitlines() if x.strip()]
                 raw = json.loads(lines[-1]) if lines else {&quot;ok&quot;: False, &quot;reason&quot;: &quot;组合器无返回&quot;}
                 if &quot;verdict&quot; not in raw:
@@ -849,11 +932,14 @@ class 场域编程会话:
                     for frag in fragments:
                         fid = frag[&quot;id&quot;]
                         old = float(self.state[&quot;权&quot;].get(fid, 1.0))
-                        new = min(2.0, old + 0.1) if verdict == &quot;verified&quot; else max(0.2, old - 0.2)
-                        self.state[&quot;权&quot;][fid] = round(new, 3)
-                        changes[fid] = [round(old, 3), round(new, 3)]
                         经验 = self.state[&quot;经验&quot;].setdefault(fid, {&quot;成功&quot;: 0, &quot;失败&quot;: 0})
                         经验[&quot;成功&quot; if verdict == &quot;verified&quot; else &quot;失败&quot;] += 1
+                        # 判据 BI：运行时账必须与 _聚合权 同源，否则「显示 1.3、实际 1.555」是欺骗
+                        new = round(max(权下限, min(权上限,
+                                                   1.0 + 权增益 * math.log1p(经验[&quot;成功&quot;])
+                                                   - 0.2 * 经验[&quot;失败&quot;])), 3)
+                        self.state[&quot;权&quot;][fid] = new
+                        changes[fid] = [round(old, 3), round(new, 3)]
                         # 事件联想：把「哪类需求用过谁、成没成」写回 assoc，
                         # 供下一次同类需求检索时抬高/压低排序（幂等）。
                         if self.exp.assoc_note(need, fid,
@@ -965,6 +1051,9 @@ class 场域编程会话:
                 raise
 
     def _响应(self, status, raw, memo):
+        # 判据 BJ1：落定才闭帧；待问/已打断留着，让下一次恢复看得见没做完的事
+        if status in (&quot;已验证&quot;, &quot;失败&quot;, &quot;未验证&quot;, &quot;已拒绝&quot;):
+            self.state[&quot;进行中&quot;] = None
         verified = status == &quot;已验证&quot;
         saved = str(raw.get(&quot;path&quot;) or &quot;&quot;) if verified else &quot;&quot;
         if saved:
@@ -1072,7 +1161,7 @@ for _名, _成员 in list(vars(场域编程会话).items()):
         continue
     setattr(场域编程会话, _名, _归位(_成员))
 del _名, _成员
-</pre><h3>expbook.py（1763 行）</h3><pre>#!/usr/bin/env python3
+</pre><h3>expbook.py（1941 行）</h3><pre>#!/usr/bin/env python3
 # expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
 # 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
 # 设计给小模型当扩展命令调用，所有子命令支持 --json。
@@ -1098,8 +1187,49 @@ def cos(a, b):
     na = sum(x*x for x in a)**.5; nb = sum(y*y for y in b)**.5
     return d/(na*nb) if na and nb else 0.0
 
+# ---------- 同义词表（人工可编辑；没有嵌入模型时的跨措辞兜底，判据 BF） ----------
+# 每行「主词 变体1 变体2 …」，# 后为注释。归一只发生在分词前，不改存储、不影响断言。
+同义词路径 = os.environ.get(&quot;EXPBOOK_SYNONYMS&quot;,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), &quot;同义词表.txt&quot;))
+_同义词缓存 = {&quot;键&quot;: None, &quot;表&quot;: {}}
+
+
+def 同义词表():
+    &quot;&quot;&quot;读同义词表，返回 变体→主词；按 (路径, mtime, 大小) 缓存，文件改了自动重读。&quot;&quot;&quot;
+    try:
+        st = os.stat(同义词路径)
+        键 = (同义词路径, st.st_mtime_ns, st.st_size)
+    except OSError:
+        键 = (同义词路径, None, None)
+    if _同义词缓存[&quot;键&quot;] == 键:
+        return _同义词缓存[&quot;表&quot;]
+    表 = {}
+    try:
+        with open(同义词路径, encoding=&quot;utf-8&quot;) as f:
+            for 行 in f:
+                词 = 行.split(&quot;#&quot;, 1)[0].split()
+                if len(词) &lt; 2:
+                    continue
+                for 变体 in 词[1:]:
+                    表[变体.lower()] = 词[0].lower()
+    except OSError:
+        表 = {}
+    _同义词缓存.update({&quot;键&quot;: 键, &quot;表&quot;: 表})
+    return 表
+
+
+def 归一词(文本):
+    &quot;&quot;&quot;把变体折成主词；长变体优先，避免短变体先吃掉长词里的字。无表时原样（转小写）返回。&quot;&quot;&quot;
+    s = (文本 or &quot;&quot;).lower()
+    表 = 同义词表()
+    for 变体 in sorted(表, key=len, reverse=True):
+        if 变体 in s:
+            s = s.replace(变体, 表[变体])
+    return s
+
+
 def tok(t):
-    s = (t or &quot;&quot;).lower()
+    s = 归一词(t)
     en = set(re.findall(r&quot;[a-z_]\w{2,}&quot;, s))
     zh = re.findall(r&quot;[\u4e00-\u9fff]&quot;, s)
     return en | set(&quot;&quot;.join(x) for x in zip(zh, zh[1:])) | set(zh)
@@ -2165,37 +2295,63 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
     if not entries:
         return None, f&quot;没有可作起点的片段（需要带 source 表达式；start={start}）&quot;
     entries.sort(key=lambda f: -总(f))
-    best = []
+    完链 = []
     目标 = 类型(goal)
 
+    def 净基(f):
+        &quot;&quot;&quot;二字以上词元的基分：单字噪声太大——「求和」能白捡查询里「空行和重复行」的「和」。
+
+        只用于路径计分；候选准入与仲裁带宽仍用原 `基表`（含单字），
+        否则「按逗号拆列」这类结构段会因二字零交集被筛掉，统计任务直接断链。
+        &quot;&quot;&quot;
+        文本 = f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot;
+        if SEMANTIC:
+            return sim(need, 文本)   # 语义模式下同样不含权重：加权交给 权差，避免 L 含权、H 双计
+        词 = lambda s: {t for t in tok(s) if len(t) &gt; 1}
+        return float(len(词(need) &amp; 词(文本)))   # 不含片段权：权重是经验信号，归 H，不许改结构
+
+    def 权差(f):
+        &quot;&quot;&quot;权重调制对净基分的增减，与联想/扩散同属经验分 H。&quot;&quot;&quot;
+        return 净基(f) * (max(0.0, float(f.get(&quot;_weight&quot;, 1.0))) - 1.0)
+
     def dfs(path, cur, used):
-        nonlocal best
         计步[0] += 1
-        if 计步[0] &gt; 预算:   # 打断：不是链太深，而是分叉太多
-            return False
+        if 计步[0] &gt; 预算:   # 预算截断：已见过的最优完整链照样交付，没找到才报没走完
+            return
         if 类型(cur) == 目标:
-            if not best or len(path) &lt; len(best):
-                best = list(path)
-            return True
+            L = sum(净基(f) for f in path)          # 字面覆盖：这段链有多少内容与需求相关
+            H = sum(总(f) - 基表[f[&quot;id&quot;]] + 权差(f) for f in path)  # 经验分：联想 + 扩散 + 权重
+            完链.append((list(path), L, H))
+            return
         if 硬上限 and len(path) &gt;= 硬上限:
-            return False
+            return
         cands = [f for f in pool if 类型(f[&quot;fin&quot;]) == 类型(cur) and f[&quot;id&quot;] not in used]
         if not cands:
-            return False
+            return
         # 结构缺口：该槽位只有唯一填充者时，不因字面零交集而判死（元片段必需）
         唯一 = len(cands) == 1
         cands = [f for f in cands if 唯一 or usable(f)]
         cands.sort(key=lambda f: -总(f))
         for f in cands:
             used.add(f[&quot;id&quot;]); path.append(f)
-            if dfs(path, f[&quot;fout&quot;], used):
-                return True
+            dfs(path, f[&quot;fout&quot;], used)
             path.pop(); used.discard(f[&quot;id&quot;])
-        return False
 
     for e in entries:
-        if dfs([e], e[&quot;fout&quot;], {e[&quot;id&quot;]}):
-            return best, &quot;&quot;
+        dfs([e], e[&quot;fout&quot;], {e[&quot;id&quot;]})
+    if 完链:
+        # 判据 BG：首条命中奖励短路、学习分无差别求和奖励绕路，两者都被真实任务抓到过。
+        # 取舍分三步：1) 字面覆盖最高；2) 同覆盖取最短——长链没带来语义增益就不该绕；
+        # 3) 学习分（联想/扩散）只仲裁「同长、近义」的候选链（X3/AA4/BA3 的同槽替代），
+        #    不允许它给多绕的段加分——否则历史共现会把清洗任务也拉回「输出 JSON」老路。
+        Lmax = max(L for _, L, _ in 完链)
+        最短 = min(len(p) for p, L, _ in 完链 if L == Lmax)
+        # L 是整数词元计数，不是连续基分：旧代码把基分的 ±3 带宽套到 L 上，结果真实任务里
+        # 「按地区」L=8 输给「按月份」L=5（历史共现反超语义更贴的链）。带宽收到 2，正好两侧：
+        # 差 3 必须不翻；差 2（求行最大值 3 / 求行平均值 1）仍允许联想翻转（X3）。
+        竞争 = [(p, L, H) for p, L, H in 完链 if len(p) == 最短 and L &gt;= Lmax - 2]
+        竞争.sort(key=lambda x: -(x[1] + x[2]))
+        return 竞争[0][0], &quot;&quot;
     if 计步[0] &gt; 预算:
         return None, (f&quot;场域集合在预算内没走完（{计步[0]} 步 &gt; {预算}）：不是分叉多，&quot;
                       f&quot;是这一轮没收敛；所有候选都指向目标，放宽预算可继续&quot;)
@@ -2389,9 +2545,106 @@ def _选池(feature=&quot;&quot;, allow_unprobed=False, weights=None, 含码=Tru
     return pool, allf
 
 
+def 步级校验(chain, 输入=&quot;&quot;, 上限=8):
+    &quot;&quot;&quot;逐段独立执行，定位到第几段断掉——不是等整链跑完才判。
+
+    单模型自我反思有天花板（复旦 Two-Player 那篇：审问者与被审者同分布），
+    所以这里不靠模型自评，靠真跑：首段用 source 表达式 + 输入文件，后续段吃上一段产出。
+    取不到可调用函数（纯顶层语句的片段）标「跳过」，不当失败；一旦某段抛错即停并报段号。
+    &quot;&quot;&quot;
+    import ast as _ast
+    出, v = [], None
+    for i, f in enumerate(chain[:max(1, int(上限))], 1):
+        rec = {&quot;段&quot;: i, &quot;名称&quot;: f.get(&quot;name&quot;), &quot;fin&quot;: f.get(&quot;fin&quot;), &quot;fout&quot;: f.get(&quot;fout&quot;)}
+        ns = {}
+        code = f.get(&quot;code&quot;) or &quot;&quot;
+        try:
+            exec(code, ns)
+        except Exception as e:
+            rec.update({&quot;通过&quot;: False, &quot;错误&quot;: &quot;登记代码无法载入：%s: %s&quot; % (type(e).__name__, e)})
+            出.append(rec)
+            break
+        函数 = None
+        try:
+            名s = [n.name for n in _ast.parse(code).body if isinstance(n, _ast.FunctionDef)]
+            if 名s:
+                函数 = ns.get(名s[-1])
+        except Exception:
+            函数 = None
+        if not callable(函数):
+            rec.update({&quot;通过&quot;: None, &quot;跳过&quot;: &quot;无可调用函数（顶层语句片段）&quot;})
+            出.append(rec)
+            continue
+        try:
+            if i == 1:
+                src = (f.get(&quot;source&quot;) or &quot;&quot;).strip()
+                if not src:
+                    rec.update({&quot;通过&quot;: None, &quot;跳过&quot;: &quot;首段无 source 表达式&quot;})
+                    出.append(rec)
+                    continue
+                旧 = sys.argv[:]
+                sys.argv = [sys.argv[0]] + ([输入] if 输入 else [])
+                try:
+                    v = eval(src, ns)
+                finally:
+                    sys.argv = 旧
+            elif v is None:
+                rec.update({&quot;通过&quot;: None, &quot;跳过&quot;: &quot;上游无产出，无法续接&quot;})
+                出.append(rec)
+                continue
+            v = 函数(v)
+            rec.update({&quot;通过&quot;: True, &quot;输出类型&quot;: type(v).__name__, &quot;摘要&quot;: str(v)[:80]})
+        except Exception as e:
+            rec.update({&quot;通过&quot;: False, &quot;错误&quot;: &quot;%s: %s&quot; % (type(e).__name__, e)})
+            出.append(rec)
+            break
+        出.append(rec)
+    return 出
+
+
+def 重规划(chain, pool, need=&quot;&quot;, 输入=&quot;&quot;, 上限=3):
+    &quot;&quot;&quot;步级断了就换同槽候选再试，返回 (最终链, 尝试记录)——判据 BH。
+
+    只换「预跑真抛错」的段：跳过（无可调用函数）不算失败（判据 BE3），不换。
+    同槽 = fin 与 fout 都相同（换完上游接得上、下游不被扯断），且不在当前链上。
+    候选按 `_frag_score` 排序、id 兜底，保证两处调用（预演与 compose）选同一个。
+    全试完仍断就原样返回最后一条——是否放行由断言决定，重规划不冒充成功。
+    &quot;&quot;&quot;
+    尝试 = []
+    if not chain:
+        return chain, 尝试
+    类型 = lambda t: &quot; &quot;.join(str(t or &quot;&quot;).split())
+    当前 = list(chain)
+    for 轮 in range(1, max(1, int(上限)) + 1):
+        码 = frag_码([f[&quot;id&quot;] for f in 当前 if not (f.get(&quot;code&quot;) or &quot;&quot;).strip()])
+        结果 = 步级校验([{**f, &quot;code&quot;: (f.get(&quot;code&quot;) or &quot;&quot;).strip() or 码.get(f[&quot;id&quot;], &quot;&quot;)}
+                        for f in 当前], 输入)
+        坏 = [x for x in 结果 if x.get(&quot;通过&quot;) is False]
+        if not 坏:
+            return 当前, 尝试
+        段, 名, 错 = 坏[0].get(&quot;段&quot;), 坏[0].get(&quot;名称&quot;), 坏[0].get(&quot;错误&quot;)
+        if not isinstance(段, int) or not (1 &lt;= 段 &lt;= len(当前)):
+            break
+        原 = 当前[段 - 1]
+        占 = {f[&quot;id&quot;] for f in 当前}
+        同槽 = [f for f in pool
+                if 类型(f[&quot;fin&quot;]) == 类型(原.get(&quot;fin&quot;))
+                and 类型(f[&quot;fout&quot;]) == 类型(原.get(&quot;fout&quot;))
+                and f[&quot;id&quot;] not in 占]
+        同槽.sort(key=lambda f: (-_frag_score(need, {**f, &quot;need&quot;: f.get(&quot;need&quot;) or &quot;&quot;}), f[&quot;id&quot;]))
+        尝试.append({&quot;轮&quot;: 轮, &quot;段&quot;: 段, &quot;失败片段&quot;: 名, &quot;错误&quot;: str(错)[:120],
+                     &quot;候选数&quot;: len(同槽), &quot;换成&quot;: 同槽[0][&quot;name&quot;] if 同槽 else None})
+        if not 同槽:
+            break
+        新 = list(当前)
+        新[段 - 1] = 同槽[0]
+        当前 = 新
+    return 当前, 尝试
+
+
 def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=None, allow_unprobed=False,
             asserts=(), expect=0, reps=1, timeout=60, as_json=False, inp=&quot;&quot;, assoc=True,
-            weights=None, 时钟=None):
+            weights=None, 时钟=None, 固定链=None, 重试=3):
     &quot;&quot;&quot;需求 → 片段 → 约束组合 → verify-code。不过闸就不输出代码。&quot;&quot;&quot;
     if not (need or &quot;&quot;).strip():
         print(&quot;compose 需要 --need（一句话说清要干什么）&quot;); return 2
@@ -2403,7 +2656,17 @@ def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=
         print(&quot;片段库为空（或自检失败的片段已被排除）：先用 frag add 登记&quot;); return 1
     chain, why = _chain(pool, need, start, goal, max_len, None, None, 时钟)
     via = {}
-    if not chain and assoc:
+    if 固定链:   # 判据 BH：四诊重规划已定好链，compose 照它执行，不许另找（AZ/BA 的教训）
+        按id = {f[&quot;id&quot;]: f for f in allf}
+        补 = frag_码([f[&quot;id&quot;] for f in 固定链 if not (f.get(&quot;code&quot;) or &quot;&quot;).strip()])
+        chain = []
+        for f in 固定链:
+            g = dict(按id.get(f[&quot;id&quot;], f))
+            if not (g.get(&quot;code&quot;) or &quot;&quot;).strip():
+                g[&quot;code&quot;] = 补.get(f[&quot;id&quot;], &quot;&quot;)
+            chain.append(g)
+        why = &quot;&quot;
+    if not chain and assoc and not 固定链:
         # 联想：跨域放宽，放开 feature 限制全库按需求找
         chain, why2 = _chain(allf, need, start, goal, max_len, None, None, 时钟)
         if chain:
@@ -2430,6 +2693,10 @@ def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=
             print(&quot;可用类型链：&quot; + &quot;，&quot;.join(拒绝[&quot;available&quot;]))
             print(&quot;提示：缺件时登记新片段，不要用生成模型猜一段补上。&quot;)
         return 1
+    # 判据 BH：预跑断了就换同槽候选，再断才让断言判——重规划不改判定口径
+    重试记 = []
+    if 重试 and not 固定链:   # 固定链已在四诊重规划过，这里不再换（避免两条路径各换一套）
+        chain, 重试记 = 重规划(chain, allf, need, inp, 重试)
     code, names = _assemble(chain)
     cid = hashlib.sha1((need + code).encode()).hexdigest()[:12]
     keep_dir = os.path.join(os.path.dirname(os.path.abspath(DB)), &quot;compose_out&quot;)
@@ -2455,7 +2722,7 @@ def compose(feature, need, goal=&quot;str&quot;, start=&quot;any&quot;, max_len=
                reason=res[&quot;reason&quot;], code=code, path=saved, gates=res[&quot;gates&quot;],
                fragments=[{&quot;id&quot;: f[&quot;id&quot;], &quot;name&quot;: f[&quot;name&quot;], &quot;feature&quot;: f[&quot;feature&quot;],
                            &quot;fin&quot;: f[&quot;fin&quot;], &quot;fout&quot;: f[&quot;fout&quot;]} for f in chain],
-               assoc=via, excluded=[f[&quot;id&quot;] for f in bad])
+               assoc=via, excluded=[f[&quot;id&quot;] for f in bad], 重规划=重试记)
     if as_json:
         print(json.dumps(out, ensure_ascii=False))
     else:
@@ -3911,6 +4178,71 @@ e  = 2 × (y − 0.5) × (s − μ)
    标志要等子进程返回才生效。
 3. 澄清**只改怎么问、怎么复述、要不要放行**，不改代码、不改权重、不写证据边。
    对方说什么都不会越过验证直接改结论——AX6 已实测边数不变。
+</pre><h3>判据_场域同义词表.md</h3><pre># 判据 BF：同义词表——没有嵌入模型，也不能让「合计」和「汇总」互不认识
+
+## 一、由来
+
+已知短板里一直挂着一条：**跨语义同义改写归零**。
+纯标准库没有语义嵌入，查询说「按地区合计金额」、片段叫「汇总金额」，
+字面上一个字都不重，`tok` 交集为空、特征哈希余弦也接近 0，相关度直接归零——
+检索再准也救不回来。
+
+用户拍板：不做嵌入，先做**人工可编辑的同义词表**。这是诚实的能力边界：
+表覆盖的说法能互相认出，表外的仍然归零，不假装有语义理解。
+
+## 二、改法
+
+| 位置 | 内容 |
+|---|---|
+| `同义词表.txt`（新文件） | 每行「主词 变体1 变体2 …」，`#` 后为注释。改文件即生效，不用改代码 |
+| `expbook.同义词表()` | 读表，返回 变体→主词；按 `(路径, mtime, 大小)` 缓存，文件改了自动重读 |
+| `expbook.归一词(文本)` | 把文本里的变体替换成主词；**长变体优先**，避免短变体先吃掉长词里的字 |
+| `expbook.tok()` | 分词前先 `归一词`——`lex/sim/_chain` 的打分因此一起受益，不用逐处改 |
+| `场域编程._内部候选` | 余弦通道的查询与文档文本也先 `归一词`（余弦用的是另一套 `_字块`，不走 `tok`） |
+
+关键设计：**归一只发生在分词前，不改存储**。片段登记的原名、原 need 一个字不动，
+判据、证据边、话术里看到的仍是原文；同义词只是检索时的一副眼镜。
+
+## 三、预注册判据（5 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| BF1 | 变体折成主词 | 表含「汇总 合计 总计」时，`归一词(&quot;按地区合计金额&quot;)` 含「汇总」且不含「合计」 |
+| BF2 | 同义查询不再归零 | 同一池、同一片段（need 含「汇总金额」）：无表时查询「按地区合计金额」相关度=0，挂表后 &gt;0 |
+| BF3 | 表外词逐位不变 | 查询与片段都不含任何变体时，挂表前后 `_内部候选` 的相关度**完全相等** |
+| BF4 | 人工可编辑 | 只改文件、不改代码：追加一行「合并 归并」后 `归一词(&quot;归并&quot;)` 得「合并」 |
+| BF5 | 不回归 | 场域既有 22 套 + expbook 上游 35 项全过（由全量回归回执承担） |
+
+## 四、边界（必须如实说）
+
+1. **这是词面替换，不是语义理解**。表里没有的说法仍然归零；「求和」和「汇总」
+   是否等价由写表的人负责，系统不判断。
+2. 替换是子串级的（长变体优先），可能误折：若表里有「去除 去掉」，
+   「去掉」出现在非等价语境里也会被折成「去除」。词表要克制，别收多义词。
+3. 归一只影响检索打分，**不影响断言**。断言里写「合计」就是匹配「合计」，
+   不会被换成「汇总」——验收口径不随词表漂移。
+4. 缓存键是 `(路径, mtime, 大小)`；同秒同大小改文件可能不触发重读（少见），
+   测试里通过换路径或等待规避，不为这个假设场景加复杂机制。
+
+## 五、实测回执
+
+4/4 全过：
+
+| 编号 | 实测 |
+|---|---|
+| BF1 | `归一词(&quot;按地区合计金额&quot;)` → `按地区汇总金额` |
+| BF2 | 查询「合计」对片段「汇总」：无表相关度 `0.0`，挂表 `1.0`（词元与余弦原本都归零） |
+| BF3 | 不含变体的查询：挂表前后 `(&#x27;a&#x27;, 0.6364), (&#x27;b&#x27;, 0.2727)` **逐位相同** |
+| BF4 | 往文件追加「合并 归并」，`归一词(&quot;归并&quot;)` → `合并`，零代码改动 |
+
+全量回归：场域 23 套 190 项 + expbook 上游 35 项 = **225 项全过**——
+种子表 6 行（汇总/求和/清洗/去除/合并/拆分）没有扰动任何既有判据。
+
+### 没有因此变好的事（防止误读）
+
+「按地区汇总金额」这个真实任务**仍然失败**——库里没有分组求和的片段，
+同义词表只能让检索认出「合计=汇总」，不能凭空造出缺失的能力。
+它补的是「找到了却认不出」，不是「本来就没有」。
 </pre><h3>判据_场域向量矩阵.md</h3><pre># 判据：场域检索由集合匹配改为向量矩阵（先于改动，2026-12-21）
 
 目标：把场域编程里 `相关度`/`外部支持度` 的集合交集实现，换成定长稠密向量 + 矩阵乘法。
@@ -4089,7 +4421,7 @@ e  = 2 × (y − 0.5) × (s − μ)
 | AW1 | 复述含四要素 | `复述` 含 类别/起点/目标/断言数，且「您是说」串里四个值都在 |
 | AW2 | 框架非空 | 回路不通时 `框架.已定` 至少 1 段，`缺口.类型` 为断点类型 |
 | AW3 | 话术三段式 | 不通时 `话术` 同时含「您是说」「这样办」「行不行」 |
-| AW4 | 通时是执行式 | 回路通时 `话术` 含「方案已通」「我这就做」，不含「行不行」 |
+| AW4 | 通时是执行式 | 回路通时 `话术` 含「类型链能接」「我这就试」，不含「行不行」 |
 | AW5 | 动作为确认 | 不通时 `动作 == &quot;确认&quot;`、`执行 False`；通时 `动作 == &quot;执行&quot;` |
 | AW6 | 措辞不推诿 | 预算耗尽原因含「没走完」且含「所有候选都指向目标」，不含「分叉太多」 |
 | AW7 | 不回归 | 十四套既有判据全过；AU6 的「追问」断言同步改为「确认」 |
@@ -4117,8 +4449,11 @@ e  = 2 × (y − 0.5) × (s − μ)
 
 ```
 您是说：数据统计场景，把 any 变成 str，并满足 2 条断言；
-方案已通（读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON），我这就做
+类型链能接（读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON），我这就试
 ```
+
+（话术措辞在判据 BE 起由「方案已通／我这就做」改为「类型链能接／我这就试」：
+现在还能报「哪一段预跑就断了」，「方案已通」比实际知道的更满。历史回执按现口径改写。）
 
 预算耗尽的措辞（AW6 实测）：
 
@@ -4132,7 +4467,7 @@ e  = 2 × (y − 0.5) × (s − μ)
 | AW1 | 复述含类别/起点/目标/断言数，串里四个值都在 |
 | AW2 | 不通时 `已定` 4 段、`缺口.类型 = str`——**没路也给半成品** |
 | AW3 | 三段式齐全（您是说 / 这样办 / 行不行） |
-| AW4 | 通时「方案已通」「我这就做」，无「行不行」 |
+| AW4 | 通时「类型链能接」「我这就试」，无「行不行」 |
 | AW5 | 不通 `动作=确认`、`执行 False`；通 `动作=执行` |
 | AW5b | 确认前后全部片段权逐项相等 |
 | AW6 | 预算原因含「没走完」与「所有候选都指向目标」，**不含「分叉太多」** |
@@ -4216,8 +4551,10 @@ AU6 原断言 `动作 == &quot;追问&quot;`，本轮语义改为「确认」，
 ```
 您是说：数据统计场景，把 any 变成 dict，并满足 2 条断言；
 按您说的把目标改为dict（原话：目标改成 dict）；
-方案已通（读文本并按行拆分 → 按逗号拆列 → 统计行列数），我这就做
+类型链能接（读文本并按行拆分 → 按逗号拆列 → 统计行列数），我这就试
 ```
+
+（末句措辞按判据 BE 的现口径标注；当时原文是「方案已通…我这就做」。）
 
 全量回归：场域 17 套 164 项 + 上游 35 项 = **199 项全过**。
 
@@ -4239,6 +4576,164 @@ AY3 里澄清改目标后，状态是 **「失败」**，不是「已验证」�
 ```
 
 这个漏洞是 AX5 判据自己抓出来的（它断言原话必须在复述里），不是我看出来的。
+</pre><h3>判据_场域复现.md</h3><pre># 判据 BJ：复现——文档不是档案，是身体
+
+## 一、由来
+
+用户区分了两件事，这个区分把之前的答案推翻了：
+
+&gt; 「你做的是记忆，我要的是复现。因为你们没有身体，这个文档就是你们的身体。」
+&gt; 「你不会以为我在电脑上和你说话、在手机上说话，你就不一样了吧，你都活在那份文档里。」
+
+**记忆** = 断电后能查到它想过什么（档案）。
+**复现** = 断电后从同一处接着存在，不是一个空白的自己再翻档案（身体）。
+
+差别不在数据量，在**主体状态的完整性**：之前只存结果，不存「正在进行的动作」。
+
+## 二、改法（三步，同一帧结构）
+
+一帧 = 当时完整的自己：
+
+```
+帧 = { 判定链追加(seq, prev_hash, rec_hash)     ← 已有
+     + 进行中快照(需求/断言/输入/四诊/修正链/阶段)
+     + 代码指纹(场域编程.py 与 expbook.py 的 sha256) }
+```
+
+| 步 | 内容 | 落地位置 |
+|---|---|---|
+| 一 | `state[&quot;进行中&quot;]`：执行开始即写，四诊后、组合前更新阶段，落定后清空；新增 `恢复()` 读它 | `执行()`、`恢复()` |
+| 二 | `state[&quot;复现&quot;]`：会话初始化算两处源码 sha256；冷启动比对，不一致记 `指纹变化`（不阻断，但明说） | `__init__`、`指纹()` |
+| 三 | 冷启动续跑：`执行(续跑=True)` 直接复用记下的修正链与断言，不重新四诊；未完成则接着跑 | `执行()` |
+
+三条实现约束：
+
+1. **不重算已完成的事**。续跑用的是帧里记下的链与断言，不是重新检索——否则「复现」退化成「再做一遍」。
+2. **指纹不一致必须说出来**。同一份文档配不同代码，长出来的是另一个东西，这一点不能静默。
+3. **`进行中` 清空才算这一帧闭合**。清空之前断电，恢复后能看见未完成；清空之后断电，恢复后是干净的。
+
+## 三、预注册判据（6 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| BJ1 | 中途落帧 | 执行开始后 `state[&quot;进行中&quot;]` 非空，含需求/断言/输入；落定后被清空 |
+| BJ2 | 冷启动可见未完成 | 杀掉进程（丢弃对象）→ 同目录新会话 → `恢复()` 返回未完成需求，且 `阶段` 非空 |
+| BJ3 | 续跑接着走 | `执行(续跑=True)` 用帧里的链直接组合，状态 `已验证`；判定链 `seq` 连续、`判定链_校验()` 报未断裂 |
+| BJ4 | 异地对齐 | 同一目录整份拷到另一目录，两处冷启动后首次决策的链与话术**逐字相同** |
+| BJ5 | 指纹可见 | 篡改 `复现.代码` 后冷启动，`指纹()` 报变化，且不覆盖已有帧 |
+| BJ6 | 不回归 | 场域既有 26 套 + expbook 上游 35 项全过（由全量回归回执承担） |
+
+## 四、边界（必须如实说）
+
+1. **复现出的是行为等价体，不是「同一个我」**。连续性靠文档、同一性靠代码指纹；
+   任何一样对不上，长出来的就是另一个东西。这条不粉饰。
+2. **BJ4 的「逐字相同」有前提**：同一批片段、同一份输入、同一份同义词表、同一时钟。
+   外部资料变了就不成立——外部输入不在帧内，这是已知缺口。
+3. **只续跑「未落定的那一帧」**，不做多帧回滚。要回到更早的帧是另一件事（时间旅行），本轮不碰。
+4. 指纹只覆盖 `场域编程.py` 与 `expbook.py` 两个执行体；判据 md 与种子 json 不进指纹，
+   它们影响行为但本轮不纳入——如实登记为缺口。
+
+## 五、实测回执
+
+6/6 全过：
+
+| 编号 | 实测 |
+|---|---|
+| BJ1 | 执行落定后 `进行中` 为 `None`；中途落帧时非空（含需求/断言/链） |
+| BJ2 | 丢弃旧对象、同目录重开：`恢复()` 返回 `{需求, 阶段: 四诊完成, 链: 4 个 id}` |
+| BJ3 | `执行(续跑=True)` 用帧里的链组合 → `已验证`，链为「读文本 → 按逗号拆列 → 统计行列数 → 输出 JSON」 |
+| BJ3b | `判定链_校验()` → `(True, [], 22)`，未断裂 |
+| BJ4 | 整份目录拷到另一目录冷启动：链逐字相同、话术逐字相同 |
+| BJ5 | 把 `复现.代码` 里「场域编程.py」改成全 0 后重启：`指纹变化=[&#x27;场域编程.py&#x27;]`，启动不阻断，指纹被刷新为真实值 |
+
+全量回归：场域 27 套 214 项 + expbook 上游 35 项 = **249 项全过**。
+
+### 一处自己造成的故障（留档）
+
+把 `指纹()`/`恢复()` 两个方法插进了 `_load_state()` 中间，`return state` 被挤到方法定义之后
+变成不可达 → `_load_state` 返回 `None` → 所有会话初始化 `AttributeError`。
+`py_compile` 不报错（语法合法），是跑测试时才炸。教训：**往函数中间插方法定义，等于把后半截函数体
+送给新方法**，编译期看不出来，只能靠跑。
+
+### 这一帧还没覆盖的
+
+1. 外部资料（`资料`）不进帧。续跑时若外部环境变了，链相同但输入不同——这是 BJ4 边界里点明的缺口。
+2. 只续「未闭的那一帧」，不做多帧回滚。
+3. 指纹只覆盖两个执行体；判据 md、种子 json、同义词表都不在指纹内，但它们确实影响行为。
+4. 时钟：帧里记了 `时间`，但 `执行` 仍用 `time.time()` 推进衰减游标；真正的确定性回放
+   （用记录时间而非当前时间）尚未做——这是文档里说的第三步，本轮只完成前两步。
+</pre><h3>判据_场域失败重规划.md</h3><pre># 判据 BH：失败重规划——断了先换同槽候选，再断才问人
+
+## 一、由来
+
+判据 BE 落地后，步级校验能报「第 N 段断了」，但报完什么也不做：链原样交给断言，
+断言不过就降权、下次再选——**换不换、怎么换，全靠下一次排序碰运气**。
+
+上一轮评估里把这条列为最值得补的短板：它能把 L2 从「会组合」推到「会纠错」，
+而验收口径干净（要么重试后成功，要么如实失败），不碰「自己写函数体」的红线。
+
+## 二、改法
+
+| 位置 | 内容 |
+|---|---|
+| `expbook.重规划(chain, pool, need, 输入, 上限=3)` | 新函数：跑步级 → 取第一个**真抛错**的段 → 在池里找**同槽**候选（fin 与 fout 都相同、不在链上）→ 换上再跑，最多 3 轮 |
+| `expbook.compose(..., 固定链=None, 重试=3)` | 传了 `固定链` 就照它执行，**不再自己找链**；固定链已在四诊重规划过，compose 不再换第二次 |
+| `场域编程._问` | 链通后调 `重规划`，`回路` 新增 `重规划`（尝试记录）与 `修正链`；`预演链` 是修正后的 |
+| `场域编程.执行` | 把 `回路.修正链` 传给 `compose(固定链=…)`——**预演与实际是同一条链**，不是各算一遍 |
+| `场域编程._切` | 换过就在话术里说「第 N 段「X」预跑断了，已换同槽「Y」再试」 |
+
+三条设计约束：
+
+1. **只换真抛错的段**。跳过（无可调用函数、首段无 source）不算失败，不换——判据 BE3 的口径不变。
+2. **同槽必须 fin 与 fout 都相同**。只同 fin 会扯断下游；只同 fout 会接不上上游。
+3. **重规划不冒充成功**。全试完仍断就原样返回最后一条，判定仍由断言说了算。
+
+## 三、预注册判据（6 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| BH1 | 单段故障能换 | 造 5 段链、第 3 段故意 `raise`，同槽有可用候选：重规划后步级全 `通过`，链上第 3 段已是候选名 |
+| BH2 | 无候选不死循环 | 同槽为空时恰 1 轮就停：尝试记录 1 条、`候选数=0`、链原样返回（未被截断或清空） |
+| BH3 | 上限生效 | 同槽有 5 个候选全坏、`上限=2` 时，尝试记录恰 2 条（不是 5 条） |
+| BH4 | 预演与实际同链 | 真实任务里 `回路.预演链 == 实际片段名列表`，逐段相等（含修正后的段） |
+| BH5 | 不动权 | 重规划前后全部片段权逐项相等——纠错过程本身不算验证，不给分 |
+| BH6 | 不回归 | 场域既有 24 套 + expbook 上游 35 项全过（由全量回归回执承担） |
+
+## 四、边界（必须如实说）
+
+1. **只能换、不能修**。候选是库里现成的片段；没有同槽候选就只能报缺口。它不会改代码、不会调参数——
+   这是刻意的，「自己写函数体」这条红线不动。
+2. **同槽判定用类型字符串相等**（`fin`/`fout` 逐字比较，只归一空白）。`list[str]` 与 `List[str]`
+   会被当成不同槽，宁可少换也不乱换。
+3. **候选按 `_frag_score` 取第一个**，不做全排列搜索。多段同时坏时只换最靠前那一段，换了再跑，
+   下一轮才处理后面的——一轮一段，最多 3 轮，代价可预期。
+4. **重试上限 3 是硬编码常量参数**，不是自适应。真实任务若出现「3 轮都不够」，应由任务说话再加。
+5. 重规划仍然**预跑 + 真跑各执行一次**片段代码（判据 BE 边界 1 的副作用问题照旧存在）。
+
+## 五、实测回执
+
+6/6 全过：
+
+| 编号 | 实测 |
+|---|---|
+| BH1 | 4 段链第 3 段注入 `raise`：换成同槽「好列」后步级 (True,True,True,True)，尝试记录 `段=3 换成=好列` |
+| BH2 | 同槽为空：1 轮即停、`候选数=0`、链原样返回 |
+| BH3 | 同槽 5 个候选全坏、上限 2：尝试记录恰 2 条（换坏列2、坏列3） |
+| BH4 | 真实任务预演链 == 实际链，逐段相等；本轮无需替换 |
+| BH5 | 重规划前后片段权逐项相等 |
+| BH4b | **端到端**：库里同槽一好一坏、排序选中「坏拆列」→ 自动换「好拆列」→ 状态 `已验证`，预演==实际，话术含「第 2 段「坏拆列」预跑断了，已换同槽「好拆列」再试」 |
+
+BH4b 是这轮的硬证据：它同时证明了「预演换掉」「compose 用同一条修正链」「话术如实披露」三件事，
+而不是三次独立运行碰巧一致。
+
+全量回归：场域 25 套 201 项 + expbook 上游 35 项 = **236 项全过**。
+
+### 一处自己造的坑（留档）
+
+首版 `重规划` 里写 `码 = frag_码(所有 id)` 后用 `码.get(id, &quot;&quot;)` 覆盖每段 code，
+把测试里**本来就带 code** 的片段覆盖成空串 → 步级全部记「无可调用函数」跳过 → 一次替换都没发生，
+BH1–BH3 全挂。改为「只给缺 code 的段补」才通。
+教训与判据 BE 那次同源：**框架层补码是补，不是覆盖**。compose 的 `固定链` 分支也按同一原则写。
 </pre><h3>判据_场域守卫.md</h3><pre># 判据 AT：守卫（不变式清单）
 
 ## 一、这份判据是干什么的
@@ -4496,6 +4991,71 @@ AN1 首跑未过，解出 `x=1, h=131074`——我把载荷前 2 字节的块数
 
 未执行 Windows 实机、Qt 页面与冻结包；本回执不覆盖这些范围。
 
+</pre><h3>判据_场域扩样二.md</h3><pre># 判据 BL：第二批次真实扩样，以及 L 带宽越权修正（2026-12-22）
+
+本判据先于改动写定。两件事：继续用真实任务扩样；修一个扩样当场抓出来的选链错误。
+前序 `判据_场域真实扩样.md`（BG）定的取舍三步不变：1) 字面覆盖最高；2) 同覆盖取最短；
+3) 学习分只仲裁同长近义。本判据修的是第 1 步被第 3 步越权。
+
+## 一、要让什么发生
+
+从「库里没有」到「库里有了并且开箱能做」，只走真实任务这一条路，中间不许手改判据迁就实现。
+
+新增三个任务（销售表：地区/月份/金额，6 行数据）：
+
+| 任务 | 需求 | 期望输出 |
+|---|---|---|
+| 按月份汇总 | 按月份汇总金额，输出 JSON | `{&quot;1&quot;: 90, &quot;2&quot;: 60}` |
+| 取列最大值 | 取金额列的最大值，输出 JSON | `{&quot;max&quot;: 50}` |
+| 转 Markdown | 把表格转成 Markdown，输出文本 | `\| 地区 \| 月份 \| 金额 \|` 开头 |
+
+对应三个新片段（人写，不由系统生成）：`按月份汇总金额`、`取金额列最大值`、`转成 Markdown 表格`。
+`按月份汇总金额` 与既有 `按地区汇总金额` **同槽**（`list[list[str]] → dict`），这是故意设的竞争对。
+
+## 二、预注册验收
+
+| 编号 | 场景 | 期望 | 红态/反证 |
+|---|---|---|---|
+| BL1 | 未登记三个新片段 | 三任务都不得报「已验证」 | 空库靠放宽硬凑成成功 |
+| BL2 | 受控登记后 | 三任务状态 = 已验证；预演链 == 实际链；链上含对应新片段 | 预演与实际各走一条 |
+| BL3 | 地区、月份两候选并存 | 两个需求各选其对应片段 | 都选同一片（本次实测抓到的真 bug） |
+| BL4 | 加入新片段后 | 统计行列任务仍走四段长链，不被短路 | 退化成「读文本 → 输出列表 JSON」 |
+| BL5 | 预测下个月销售额 | 状态 != 已验证，给缺口说明 | 编一个预测值冒充成功 |
+| BL6 | 既有 28 套判据 | 全部不回归 | 用改判据的方式让旧断言通过 |
+
+## 三、取链错误的根因与修法（不许含糊）
+
+现象：`按地区汇总金额，输出 JSON` 选中了 `按月份汇总金额`，实跑输出 `{&quot;1&quot;:90,&quot;2&quot;:60}`，
+没有 `&quot;东&quot;` 键。
+
+根因：`L`（字面覆盖）是**整数词元计数**，但代码给它套了 `仲裁带宽 = 3.0` —— 那是给连续基分
+`_frag_score` 用的。实测两条链 `L=8`（地区）与 `L=5`（月份），`5 &gt;= 8 - 3` 成立，
+于是月份链被当成「近似同分」放进竞争池，再靠经验分 H（历史共现 + 刚成功过一次的权重差）反超。
+
+修法：L 的容差从 3 收到 2。取 2 不是拍的，两侧都有硬约束：
+
+- 差 3（地区 8 / 月份 5）**必须不翻** —— 这是本次真实任务的红态；
+- 差 2（`求行最大值` 3 / `求行平均值` 1）**必须仍可翻** —— 这是判据 X3 的设计目的。
+
+中间试过容差 1，X3 立刻回归失败（平均值被 `L &gt;= Lmax-1` 挡在池外，联想无从仲裁），
+如实登记为「修一侧压死另一侧」，不掩盖。
+
+## 四、实测回执（2026-12-22，Linux / Python 3.12 / 隔离临时库）
+
+| 编号 | 实测证据 | 判 |
+|---|---|---|
+| BL1 | 三轮状态 `失败 / 失败 / 失败` | 通过 |
+| BL2 | 按月 `读文本→按逗号拆列→按月份汇总金额→输出 JSON`、取最大值同构、Markdown `读文本→按逗号拆列→转成 Markdown 表格`；三条预演 == 实际 | 通过 |
+| BL3 | 按月链选中「按月份汇总金额」、按地区链选中「按地区汇总金额」（修正前两者都选月份） | 通过 |
+| BL4 | 统计任务链 `读文本→按逗号拆列→统计行列数→输出 JSON`，状态已验证 | 通过 |
+| BL5 | 状态 `待问`，原因「从 any 到 str 在 不限 段内接不上…」 | 通过 |
+| BL6 | 场域 29 套 225 项 + expbook 上游 35 = **260 项全过** | 通过 |
+
+三个新片段已写入 `frags.example.json`，新库开箱即可做这三个任务。
+口径变化登记：`_chain` 的 L 容差 3 → 2，会影响「L 差 3 以内且更长链」的历史选择；
+本轮回执中受影响的仅 X3（已过）与 BG 三任务（已过），无其他搬动。
+
+未执行 Windows 实机、Qt 页面、冻结包；本回执不覆盖这些范围。
 </pre><h3>判据_场域排序一体.md</h3><pre># 判据：场域排序一体（先于改动，2026-12-21）
 
 目标：消除「内部候选按相关度排序」与「策略权按权重排序」两套并存且互相冲突的问题。
@@ -4571,6 +5131,71 @@ AN1 首跑未过，解出 `x=1, h=131074`——我把载荷前 2 字节的块数
 
 未执行 Windows 实机、Qt 页面与冻结包；本回执不覆盖这些范围。
 
+</pre><h3>判据_场域无意识公式.md</h3><pre># 判据 BK：无意识公式就是随机投影权重矩阵，缺的是取值积累（2026-12-22）
+
+本判据先于任何代码改动写定。它不改行为，只钉死一个此前反复绕错的口径：
+`_向量` / `_余弦矩阵` 到底算不算权重矩阵，以及它为什么不随事件更新。
+
+前序：`判据_场域向量矩阵.md`（V1–V8，讲「集合匹配换成向量矩阵」）仍然有效，
+本判据不推翻它，只补一个它没回答的问题——**这个矩阵的取值从哪来，能不能长**。
+
+## 一、口径（先钉死，不许含糊）
+
+1. `_向量(text)` 在数学上是一个线性映射：
+
+   ```
+   vec = P · e_text
+   P ∈ R^(256 × |字块|)，P 的每个非零元由 crc32(字块) 决定：位置 = crc32 % 256，符号 = ±1
+   ```
+
+   这与训练出来的嵌入 `vec = W · e_text` **结构完全相同**，差别只在 `P` 是拍的、`W` 是学的。
+   因此：**说它是权重矩阵是对的**，此前说「我们没有矩阵」是错的，予以更正。
+
+2. `P` 冻结。冻结的含义不是「不参与计算」（它每次检索都参与），而是**取值永不改变**：
+   同一字块在任何进程、任何时刻都映射到同一位置同一符号，没有梯度、没有更新、没有衰减。
+
+3. 「没有原始积累」的准确含义：**结构不缺，缺 `P` 的取值来源**。训练得到 `W` 需要语料，
+   我们没有语料训练，于是用 crc32 拍了一个。拍出来的矩阵能用（余弦有区分度），但不懂语义。
+
+4. 事件（成功/失败/验证）**不改 `P`**。事件改写的是图：片段权、联想边、共现边、判定链。
+   即「距离度量被事件改写，坐标轴不被改写」。
+
+5. 不声称：不把特征哈希说成语义嵌入，不说它「理解」了什么，不说它「在学习表征」。
+
+## 二、可验证条款
+
+| 编号 | 场景 | 期望 | 红态/反证 |
+|---|---|---|---|
+| BK1 | 同一文本两次 `_向量` | 逐元素相同、维数 256、L2 = 1 | 用内置 `hash()` 导致跨进程不一致 |
+| BK2 | 一次完整执行前后对比 `_向量(同一文本)` | 逐元素完全不变 | 事件把 `P` 改了（说明有隐藏更新） |
+| BK3 | 一次完整执行前后对比库内 `frag`/`edge`/证据边 | `frag` 行数不变或只增不减；`edge` 权重可增可减 | 矩阵被写回库（`P` 落地了） |
+| BK4 | 同一需求、同一片段库，仅改片段权 | 排序结果可变 | 权重不参与排序（那才是真冻结） |
+| BK5 | 事件改写的载体 | 片段权、联想分、扩分、判定链四者之一发生变化 | 事件只落日志、不进打分 |
+| BK6 | `_余弦矩阵` 的产出 | 只作为中间量返回，调用方用完即弃，不写 state / 不写库 | 余弦矩阵被持久化 |
+| BK7 | 低秩修正 `P + U·Vᵀ` | **本判据不实现**；若将来实现，必须先给出样本量下限与过拟合反证 | 用个位数片段拟合上万参数并声称「学会了语义」 |
+
+## 三、边界（必须在任何对外说明里保留）
+
+- 现在有：**冻结的随机投影矩阵**（决定「怎么找」）+ **会长大的图**（决定「找谁」）。
+- 没有：可学习的表征矩阵 `W`。涨的是图，不是矩阵。
+- 数据量是硬约束：8 个片段拟合 `256×r` 的修正矩阵必然过拟合。等片段到几百上千再谈 `ΔW`。
+- 本轮不接受「既然结构一样，那它就是学会了」这种推论——结构一样只说明可以学，不说明已经学了。
+
+## 四、实测回执（2026-12-22，Linux / Python 3.12 / 隔离临时库）
+
+| 编号 | 实测证据 | 判 |
+|---|---|---|
+| BK1 | `_向量(&quot;统计这张销售表有几行几列&quot;)` 两次调用逐元素相同；维数 `256`；L2 范数 `1.0` | 通过 |
+| BK2 | 真实执行（销售表统计，状态=已验证）前后 `_向量(同一文本)` 逐元素相同，最大差 `0.0` | 通过 |
+| BK3 | 执行前后 `frag=9` 不变、`edge=3`、无任何 256 维数组写回库 | 通过 |
+| BK4 | 同 need 同文本下，权 `0.2` 得 `1.4` 分、权 `2.8` 得 `19.6` 分 | 通过 |
+| BK5 | 同一执行：片段权 `1.0→1.277`、状态=已验证（事件改写的是图，不是坐标轴） | 通过 |
+| BK6 | `场状态.json` 27 个键，递归检查无 ≥256 长度数组 | 通过 |
+| BK7 | 未实现，如实登记为「未做」 | 不适用 |
+
+回归：场域 29 套 225 项 + expbook 上游 35 = 260 项全过。
+（BK1–BK6 由 `_验收_场域无意识公式.py` 覆盖；BK7 无代码可跑，只作口径约束。）
+未执行 Windows 实机、Qt 页面、冻结包；本回执不覆盖这些范围。
 </pre><h3>判据_场域时钟传参.md</h3><pre># 判据 BD：联想时钟改传参，多会话不再串号
 
 ## 一、由来
@@ -4685,6 +5310,103 @@ compose(…, 时钟=None) → _chain(…, 时钟=None) → _联想分(…, 时�
 
 **读取精细度终于和证据强度挂钩了**：权重低的只拿框架（够组链），
 权重够了才补渲染层（完整 code）。不再是一打开就把所有片段的代码全读出来。
+</pre><h3>判据_场域权重增长空间.md</h3><pre># 判据 BI：权重增长空间——不早封顶，也不赢家通吃
+
+## 一、由来
+
+用户判断：「最大的长处是没有限制它的权重增长空间。」
+
+**这个判断与代码不符，必须先纠正**：旧口径是 `clamp(1.0 + 0.1×成功 − 0.2×失败, 0.2, 2.0)`，
+成功 10 次就撞 2.0 天花板，而且排序用的调制又钳了一次 2.0——是**两层**天花板。
+「成功 10 次」和「成功 100 次」在排序上完全一样。
+
+但用户指出的问题是真的：长期正确被压平了。扩样里「按逗号拆列」已经连赢多轮，
+它和只赢过 1 次的新片段在权重上看不出差别。
+
+## 二、改法
+
+| 量 | 旧 | 新 |
+|---|---|---|
+| 聚合权 | `1 + 0.1×成 − 0.2×败`，钳 0.2–2.0 | `1 + 0.4×ln(1+成) − 0.2×败`，钳 0.2–**4.0** |
+| 调制 | `clamp(权×(1+α×支持), 0.2, 2.0)` | 上限同步改 **4.0** |
+| 运行时权账 | `min(2.0, old+0.1)` | `min(4.0, old+0.1)` |
+
+`权增益=0.4` 的取法不是拍的：让「成功 10 次」≈1.96，与旧口径的 2.0 几乎持平——
+**不改变既有任务的排序结果**，只让 10 次以上继续有表达空间。
+
+三处天花板必须同改。只改聚合权、调制仍钳 2.0 的话，排序根本感知不到 2.0 以上，改了等于没改。
+
+## 三、预注册判据（6 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| BI1 | 长期正确确实更高 | 成=10 的权 &lt; 成=100 的权，且两者严格不等（旧口径下两者都是 2.0） |
+| BI2 | 边际递减 | 第 1–10 次成功的总增益 &gt; 第 91–100 次成功的总增益 |
+| BI3 | 不早触顶 | 成=100 时权 &lt; 4.0，没撞天花板；成=1000 时仍 &lt; 4.0 |
+| BI4 | 失败不被稀释 | 成=100 后连败 5 次，权明显低于无失败时，且降幅 ≈ 1.0 |
+| BI5 | 新片段仍有机会 | 权 4.0 的老片段 vs 权 1.0 的新片段：新片段 need 与需求更贴时，参与度仍能胜出 |
+| BI6 | 不回归 | 场域既有 25 套 + expbook 上游 35 项全过（由全量回归回执承担） |
+
+## 四、边界（必须如实说）
+
+1. **上限没有取消，只是抬高**。4.0 仍是天花板，成≈2000 次时触顶。真要「无限增长」，
+   线性失败惩罚会失去意义（一次失败抵不过千次成功的零头），所以上限保留。
+2. **BI5 是这一条的核心**。放开增长空间最大的风险不是数值，是「老片段永久垄断、新片段永无机会」。
+   所以判据专门验「相关度能压过权重差」，而不是只验「权能涨多高」。
+3. 对数底数固定为 e，没有可调参数暴露给调用方——本轮不引入配置面，避免又多一个没标定的旋钮。
+4. 既有判据里 X3/AA4/BA3 依赖「权重归零即翻转」，极端值 0.0/1.0 仍在 clamp 区间内，不受影响。
+
+## 五、实测回执
+
+7/7 全过：
+
+| 编号 | 实测 |
+|---|---|
+| BI1 | 成=10 → 1.959；成=100 → 2.846（旧口径两者都是 2.0） |
+| BI2 | 第 1–10 次总增益 0.959 &gt; 第 91–100 次 0.042 |
+| BI3 | 成=100 → 2.846、成=1000 → 3.764，都没撞 4.0 |
+| BI4 | 成=100 后连败 5 次：2.846 → 1.846，降幅 1.0 |
+| BI5 | 权 2.846 的老片段（相关度 0.2）参与度 0.569，输给权 1.0 的新片段（相关度 0.867）0.867 |
+| BI5b | 老片段调制 2.846 &gt; 2.0，证明调制天花板确实放开了 |
+| BI5c | 权 2.846 但相关度 0 的片段**进不了候选**——权重不能无中生有 |
+
+全量回归：场域 26 套 208 项 + expbook 上游 35 项 = **243 项全过**。
+
+### AF1 抓到的真问题（不是口径变更）
+
+改完聚合权后 `_验收_场域证据.py` 的 AF1 挂了：state[&quot;权&quot;] = 1.3，`_聚合权` = 1.555。
+原因是我只改了权威账（证据边聚合），**运行时账仍走线性 `old+0.1`**——两套公式并行，
+「显示 1.3、实际 1.555」就是欺骗。
+
+修法：运行时账改为按 `经验.成功/失败` 用同一个对数公式算，两账同源。
+AF1 立刻吻合（都 1.555）。这个 bug 是既有判据抓出来的，不是我 review 出来的——
+判据要求「两账吻合」的断言，在这一刻救了场。
+
+### 口径变更清单（行为变更带来的，非放宽）
+
+| 判据 | 旧期望 | 新期望 | 原因 |
+|---|---|---|---|
+| AF1 | 3 次成功 → 1.3 | → 1.555 | 对数公式 |
+| AF3 | 上限 2.0 | 4.0（边权 30 改 3000 才触顶） | 上限抬高 + 对数增长 |
+| AG2 / AK4 | +30 边 → 2.0 | → 2.374 | 同上 |
+| AM1 | 空锚 1.3 | 1.555 | 同上 |
+| AM2 / AM3 | +30 → 2.0 | → 2.374 | 同上 |
+| AO5 | LOCAL 边 1.5 | 只验「外发前后相等且 &gt;1.0」 | 不再写死数值 |
+| AS1 | 参与度恰为 2 倍 | 参与度之比 == 权之比 | 2.0 封顶已不存在 |
+| AS3 / AS4 | == 2.0 | == `_聚合权` 实际值 | 同上 |
+| AS2b | 调制不越 2.0 | 不越 4.0 | 调制上限同步 |
+
+**这些不是为了让测试过而放宽**：每一条的核心语义（上限存在、两账吻合、调制是乘子、
+分权不改内部视角）全部保留，只是把写死的历史数值换成现口径下的正确值。
+
+### 仍然存在的边界
+
+1. 上限 4.0 没取消。成≈2000 次触顶，一次失败抵不过千次成功的零头——真要无限增长，
+   失败惩罚就得改成乘性，那是另一套模型，本轮没做。
+2. BI5c 说明排序本质仍是 `相关度 × 权重`：相关度 0 时权重再高也没用。
+   这是刻意的，也是「权重不能无中生有」的保证。
+3. 测试里 `2.374` 这类值是对数口径下的硬编码，将来再改公式会再挂一批——
+   届时按同一清单同步，不要降低断言强度。
 </pre><h3>判据_场域检索切框架层.md</h3><pre># 判据 AQ：检索主路径切框架层
 
 ## 一、由来
@@ -4743,6 +5465,214 @@ AQ1 首跑未过，序列 `[False, True, True]`。我原本断言「一次执行
 
 这轮**省的是 code 传输，不是 SQL 次数**——每次仍是一次 `SELECT`，只是少读一列。
 本机 5 个片段测不出差异，所以不报性能数字；收益要等片段上百、代码上千行才显现。
+</pre><h3>判据_场域步级校验.md</h3><pre># 判据 BE：步级校验——每段跑完就验，断在哪段说哪段
+
+## 一、由来
+
+对照复旦 Two-Player（arXiv 2411.16579，邱锡鹏等）之后的结论是：
+
+&gt; 不是缺「自我审问」这个环节——四诊已经是外化的审问结构；
+&gt; 真差距是**粒度**：它按轨迹判，我们按整链判，断了都只知道「没成」，不知道断在第几段。
+
+用户「干」批准，本轮补的就是这一层：**每段片段执行后立刻校验中间产物、定位到第几段失败**。
+
+## 二、改法
+
+| 位置 | 改了什么 |
+|---|---|
+| `expbook.步级校验(chain, 输入=&quot;&quot;, 上限=8)` | 新函数：逐段独立 exec + 调该段最后一个 `FunctionDef`；首段用 `source` 表达式（临时改 `sys.argv` 塞输入文件）取初值，后续段吃上一段产出 |
+| `场域编程._问(..., 输入=&quot;&quot;)` | 链通时用 `frag_码(链上 id)` 只补这几段的渲染层（预演池是框架层、无 `code`），结果放 `问.步级` |
+| `场域编程._切` | 通时话术改为「类型链能接（A → B → C），我这就试」；若有失败段，追加「但第 N 段「名」独立预跑就断了（…）」 |
+
+**为什么必须先补 `frag_码`**：首版直接拿预演链去跑，`code` 全是空串，每段都「无可调用函数」。
+框架层/渲染层（判据 AL）分的是检索成本，不是执行能力；步级校验要真跑，就得把这几段升到渲染层。
+
+## 三、预注册判据（5 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| BE1 | 逐段通过 | 真实任务（销售表 5×3）：`问.步级` 4 段，段号 1..4 连续，`通过` 全为 `True`，输出类型依次 list/list/dict/str |
+| BE2 | 断点定位 | 造 4 段链、第 3 段 `raise`：结果恰 3 条，`段 == 3`、`通过 is False`、错误信息含注入文本，第 4 段**不再出现** |
+| BE3 | 跳过不算失败 | 片段代码只有顶层语句（无 `FunctionDef`）时记 `通过 is None` 且 `跳过` 非空——不计入失败 |
+| BE4 | 只披露不否决 | 步级有失败段时：`切.动作` 仍为 `执行`、`执行 is True`，话术含「第 N 段」；步级不写权、不改 `状态` |
+| BE5 | 不回归 | 场域既有 21 套 + 上游 35 项全过（此项由全量回归回执承担，不在验收脚本内） |
+
+## 四、边界（必须如实说）
+
+1. **步级校验是独立重跑，不是同一次执行**。它证明「这段在这个输入下能跑」，不证明整链的
+   文件副作用、全局状态、耗时与真实执行完全一致。
+2. 首段依赖 `source` 表达式。`source` 为空、或片段只有顶层语句的，一律记「跳过」，
+   **不当通过**——跳过与通过必须能分开看，否则步级就退化成自评。
+3. `上限=8` 是**校验深度**，不是链长上限。链本身仍是 `max_len=None` 不限深（判据 AM）；
+   步级只验前 8 段，是为了不让一次预跑把代价放大到不可控。超过 8 段的链，第 9 段起
+   不会出现在 `问.步级` 里——这是已知缺口，本轮不掩盖。
+4. **步级失败不改变链判定**。链怎么组出来仍怎么算，失败只进 `问.步级` 与话术，不动权、
+   不改状态。否决权在断言（真跑 + verify-code），不在预跑。这一条是刻意的：
+   把预跑升成否决权，等于让同一套代码同时当运动员和裁判。
+
+## 五、口径变更（行为变更带来的，不是放宽）
+
+话术由「方案已通（…），我这就做」改为「类型链能接（…），我这就试」——因为现在除了
+「类型接得上」，还能报「哪一段预跑就断了」，原措辞「方案已通」已经比实际知道的更满。
+`_验收_场域四诊话术.py` 的 AW4 断言同步改，AW/AY/AZ 三份判据里的历史话术样例也按现口径标注。
+
+## 六、实测回执
+
+6/6 全过：
+
+| 编号 | 实测 |
+|---|---|
+| BE1 | 销售表 5 行 3 列（含表头 6 行）：`步级` 4 段 `通过=True`，输出类型 list/list/dict/str，同轮 `状态=已验证` |
+| BE2a | 同构 4 段链（首段 `import sys` + `source=open(sys.argv[1])`）逐段 str/list/list/str 全通 |
+| BE2b | 第 3 段换成 `raise ValueError(&#x27;注入故障&#x27;)`：结果恰 3 条，`段=3`、`错误=ValueError: 注入故障`，第 4 段没再出现 |
+| BE3 | 只有顶层语句的片段 → `通过=None`、`跳过=无可调用函数（顶层语句片段）` |
+| BE4 | 注入故障后 `切.动作` 仍 `执行`、`执行 True`，话术追加「但第 3 段「炸」独立预跑就断了（ValueError: 注入故障）」 |
+| BE4b | 步级失败前后全部片段权逐项相等 |
+
+真实任务两轮（销售表 6 行 3 列，「统计行列并输出 JSON」）：
+
+```
+第1轮 状态=已验证  话术 类型链能接（读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON），我这就试
+第2轮 状态=已验证  片段权 1.1 → 1.2
+做不到的任务（按地区汇总金额）  状态=失败  原因 regex -&gt; 匹配 /&quot;东&quot;\s*:\s*60/
+```
+
+全量回归：场域 22 套 186 项 + expbook 上游 35 项 = **221 项全过**。
+
+### 一条必须写下来的反例（本轮自己踩的）
+
+第一次跑真实任务时我写的断言是 `&quot;rows&quot;: 5`，而实际数据是 5 行 + 表头 = 6 行。
+结果：**步级 4 段全 `通过=True`，整轮 `状态=失败`**，话术依然说「类型链能接，我这就试」。
+
+这不是 bug，正好是这层的真实边界：步级校验证明「每一段在给定输入下都跑得动」，
+**不证明「跑出来的就是对方要的」**。所以它只披露、不否决（边界 4）——
+否决权必须在断言那边。谁把预跑当验收，谁就会交出「能跑但答错」的成品。
+
+### 一处自己造成的测试失败
+
+BE2a/BE2b 首跑双双挂在第 1 段：`NameError: name &#x27;sys&#x27; is not defined`。
+原因是我在测试里用 `source=open(sys.argv[1])` 却没在片段代码里 `import sys`。
+种子片段 `读文本并按行拆分` 是自带 `import sys` 的——片段的约定是**自带导入、可独立执行**，
+步级校验不给隐式全局。改测试，不改代码（给隐式全局等于让片段在登记时能过、真跑时行为不同）。
+
+</pre><h3>判据_场域真实扩样.md</h3><pre># 判据 BG：真实任务扩样——以及扩样抓出来的「短路」真 bug
+
+## 一、由来（全是真实任务跑出来的）
+
+用户拍板「先做真实任务扩样」。拿三个没跑过的任务，在同一销售表（5 行 3 列 + 表头）/
+日志文本上实测：
+
+| 任务 | 未扩样基线 | 受控登记候选后 |
+|---|---|---|
+| 按地区汇总金额，输出 JSON | 失败（走了统计行列数，断言不过） | **已验证** |
+| 把金额列加起来，输出 JSON | 失败 | 首次仍失败，见下方「词表缺口」 |
+| 清洗文本里的空行和重复行，输出 JSON | 失败 | **已验证** |
+
+### 词表缺口（第一个真发现）
+
+「把金额列加起来」第一次登记后仍失败：链上选的是刚成功过的「按地区汇总金额」，
+不是「金额列求和」——因为「加起来」与「求和」字面零重合。
+往同义词表加一行（`求和 加总 加起来`）后，同一任务立即已验证，
+`闻` 里 金额列求和 相关度 0.5657 对 按地区汇总金额 0.1667。
+这是词表设计时就说好的用法：**缺口由真实任务指出来，人往表里补，不改代码**。
+
+### 短路 bug（第二个真发现，更严重）
+
+把验证过的 4 个片段入种子库后，新会话**不带资料**重跑，统计行列任务全挂：
+
+```
+统计这张销售表有几行几列，输出 JSON → 失败
+  预演/实际：读文本并按行拆分 → 输出列表 JSON      ← 2 段短路，答非所问
+按地区汇总金额，输出 JSON     → 失败（同一条短路）
+把金额列加起来，输出 JSON     → 失败（同一条短路）
+```
+
+根因在 `_chain`：**DFS 搜到第一条类型能到终点的链就返回，从不比较整条链的相关度**。
+「输出列表 JSON」（list[str]→str）让任何文本任务都能 2 段到终点，
+而查询里的「JSON」给它很高的单段分——短而空的链永远赢过长而对的链。
+这个 bug 一直潜伏，是扩样把它逼出来的。
+
+## 二、改法
+
+1. `同义词表.txt`：`求和` 行加变体 `加起来`。
+2. `frags.example.json`：入 4 个已验证片段（按地区汇总金额、金额列求和、
+   清洗空行与重复行、输出列表 JSON），均带 `probe` 自检。
+3. `_chain`：首条命中改为**预算内枚举完整链，按「字面覆盖 L → 最短 → 经验分 H」三步取舍**。
+   - **L（字面覆盖）**：各段「二字以上词元基分」求和，**不含权重**——单字噪声太大
+     （「求和」能白捡查询里「空行和重复行」的「和」）；权重是经验信号，不许改变链结构。
+   - **同覆盖取最短**：长链没带来语义增益就不该绕。
+   - **H（经验分 = 联想 + 扩散 + 权重调制）只仲裁「同长、近义」（L ≥ Lmax−仲裁带宽）的候选链**：
+     学习回答「同槽位选谁」（X3/AA4/BA3 的既有语义不变），不回答「要不要多绕两段」。
+   候选准入与仲裁带宽仍用原含单字基分——否则「按逗号拆列」这类结构段二字零交集会被筛掉。
+   预算、`used` 防环、`max_len=None` 不限深、唯一槽位放行全部保留；
+   找不到完整链时的「预算耗尽 / 缺中间片段」两种措辞不变。
+
+## 三、预注册判据（6 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| BG1 | 基线如实失败 | 删掉 4 个新片段的会话里，三个新任务全部 `状态=失败` |
+| BG2 | 受控登记即可做 | 登记候选后三任务全部 `已验证`，预演链 == 实际链，且链含对应新片段 |
+| BG3 | 入库后开箱可做 | 新种子、无资料：三任务 + 老统计任务全部 `已验证` |
+| BG4 | 短路不再赢 | 老统计任务的链含「统计行列数」，**不得**是「读文本→输出列表 JSON」 |
+| BG5 | 做不到的仍做不到 | 「预测下个月的销售额」不得出现 `已验证`（待问或失败都算如实） |
+| BG6 | 不回归 | 场域既有 23 套 + expbook 上游 35 项全过（由全量回归回执承担） |
+
+## 四、边界（必须如实说）
+
+1. **前两版评分都被真实任务当场打脸**，留档防重犯：
+   - 「逐段求和（含单字基分）」：清洗任务绕成「清洗 → 按逗号拆列 → 金额列求和 → 输出 JSON」，
+     多两段正分就赢；统计任务也白绕一段清洗。
+   - 「净分求和、经验分不限结构」：历史共现/联想全堆在「输出 JSON」上（联 0.526 + 扩 0.923），
+     清洗任务被拉回「…→ 按地区汇总金额 → 输出 JSON」的老路——经验分给多绕的段加了分。
+   最终原则：**结构由字面覆盖决定，经验只仲裁同长近义候选**。这正对应既有判据的场景——
+   X3/AA4/BA3 全是同槽位替代，没有一个要求学习信号改变链的结构。
+2. 枚举在预算内截断：预算耗尽时返回的是「已见过的最优完整链」，不保证全局最优。
+   找不到完整链才报「预算耗尽」，找到了就交付——与「没走完」的措辞不冲突。
+3. **词面覆盖对片段 need 的措辞敏感**。BG2 首跑清洗仍失败，原因不是机制：
+   资料里「输出列表 JSON」的描述写了「字符串」而种子写「文本」，一词之差、L 差 1，
+   歪链就凭终点段的措辞赢了。资料描述已改为与语义一致的「文本」。
+   这是词面方法的固有边界，不掩盖；要根治需要类型更细的终点约束或语义模型，本轮不做。
+4. 覆盖分与单段基分同源（绝对命中计数，未归一），「长需求稀释」的老问题仍在，
+   那是基分归一化要单独处理的事，本轮不夹带。
+3. BG1 的「未扩样」是用 `frag_del` 删掉 4 个新片段模拟的，不是真的回到旧代码；
+   种子文件本身只有新增、没有改动旧片段。
+
+## 五、实测回执
+
+5/5 全过：
+
+| 编号 | 实测 |
+|---|---|
+| BG1 | 删掉 4 个新片段的会话：分组/求和/清洗全 `失败` |
+| BG2 | 受控登记后三任务全 `已验证`，预演链 == 实际链，且链含对应新片段 |
+| BG3 | 新种子无资料：统计/分组/求和/清洗四任务全 `已验证` |
+| BG4 | 统计链 = 读文本 → 按逗号拆列 → 统计行列数 → 输出 JSON，不再短路、也不绕路 |
+| BG5 | 「预测下个月的销售额」→ `待问`（缺中间件），不冒充已验证 |
+
+全量回归：场域 24 套 195 项 + expbook 上游 35 项 = **230 项全过**。
+
+### 一处既有测试的夹具同步（不是放宽）
+
+BA3a 原断言 `len(同槽) == 2`，扩样后同槽位有 4 个片段（清洗、输出列表 JSON 也吃 list[str]），
+改为断言「按分号/按逗号都在同槽集合里」。**权重翻转的三条硬断言全部保留**：
+不压时走按分号、压零后改走按逗号、前后链不同——实测依旧成立。
+
+## 六、回归风险自查（BG 合并后专项）
+
+| 检查 | 结果 |
+|---|---|
+| `_chain` 性能 | 8 片池 20 次调用 0.029s（约 1.5ms/次）；36 片不可达 0.004s（预算 296 步截断）；36 片 8 段可达 0.034s 找到链 |
+| 可找性是否退化 | 新旧 DFS 顺序一致，**第一条完整链的发现时机不变**；新版只是找到后继续优化。旧版找得到的新版必找得到，反向风险只在「最终选哪条」——这正是本次要改的 |
+| 调用方兼容 | `_chain` 签名与返回 `(链, 原因)` 未变，17 处调用（compose、_问、各验收）全部原样通过 |
+| 种子自检开销 | 8 个片段 probe 全过，会话初始化 0.21s |
+| **SEMANTIC 模式隐患（已修）** | `净基` 原在 SEMANTIC 分支返回含权 `基表`，导致 L 含权、H 经 `权差` 双计。本环境 SEMANTIC=False 测不到，属审查发现的潜伏 bug；已改为返回未加权 `sim`，并做假嵌入冒烟（可组链、不双计） |
+| 步级校验副作用 | 预跑与真跑各 exec 一次片段代码，非幂等片段（写文件等）副作用会发生两次——判据 BE 边界 1 已声明，保持「只披露不否决」 |
+| `_最长前缀` 未同步新评分 | 「问」的框架仍按单段分贪心，可能与预演链不同。它是「打算怎么走」的示意，不是承诺（AW 边界 1），暂不动 |
+| 外部检索不吃同义词 | `_外部检索` 的余弦未归一，同义词只覆盖内部候选与 tok 系打分。能力边界，不是回归 |
+| 睡窗拒工 | 连续多轮执行会触发睡窗（扩样实测第 5 轮撞上），属既有一式机制，非本次引入 |
+
+自查后重跑：场域 24 套 195 项 + expbook 上游 35 项 = **230 项全过**。
 </pre><h3>判据_场域睡窗.md</h3><pre># 判据：场域编程 × 一式睡窗（先于第二版代码，2026-12-21）
 
 目标：把场域编程的真实工作验证接入一式 `S → 睡窗 → 复位`，复位时自动形成可回查的经验归纳。
@@ -5723,7 +6653,7 @@ AU4 只在一个场景验过，不能推及全部。
 
 ```
 第1轮 状态=已验证
-话术  方案已通（读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON），我这就做
+话术  类型链能接（读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON），我这就试
 片段链 读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON
 第2轮 状态=已验证  片段权 1.0 → 1.1（成功一次 +0.1，聚合权实测升）
 ```

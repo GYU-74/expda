@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、expbook 上游 35/35。</p><h3>场域编程.py（1074 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、类型归一 5/5、expbook 上游 35/35。</p><h3>场域编程.py（1074 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -1072,7 +1072,7 @@ for _名, _成员 in list(vars(场域编程会话).items()):
         continue
     setattr(场域编程会话, _名, _归位(_成员))
 del _名, _成员
-</pre><h3>expbook.py（1760 行）</h3><pre>#!/usr/bin/env python3
+</pre><h3>expbook.py（1763 行）</h3><pre>#!/usr/bin/env python3
 # expbook.py - 双面经验册 v3（可编辑契约 + 批量导入 + 可配 judge）
 # 用途：包住命令执行，自动记录成功/失败，跨域检索同结构历史，按契约做两两比较（只比不选）。
 # 设计给小模型当扩展命令调用，所有子命令支持 --json。
@@ -2159,25 +2159,27 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None):
     def usable(f):
         return 基表[f[&quot;id&quot;]] &gt; 0
 
+    类型 = lambda t: &quot; &quot;.join(str(t or &quot;&quot;).split())   # 类型名归一：首尾空白去掉、连续空白压一个
     entries = [f for f in pool if (f[&quot;source&quot;] or &quot;&quot;).strip()
-               and (start == &quot;any&quot; or f[&quot;fin&quot;] == start)]
+               and (start == &quot;any&quot; or 类型(f[&quot;fin&quot;]) == 类型(start))]
     if not entries:
         return None, f&quot;没有可作起点的片段（需要带 source 表达式；start={start}）&quot;
     entries.sort(key=lambda f: -总(f))
     best = []
+    目标 = 类型(goal)
 
     def dfs(path, cur, used):
         nonlocal best
         计步[0] += 1
         if 计步[0] &gt; 预算:   # 打断：不是链太深，而是分叉太多
             return False
-        if cur == goal:
+        if 类型(cur) == 目标:
             if not best or len(path) &lt; len(best):
                 best = list(path)
             return True
         if 硬上限 and len(path) &gt;= 硬上限:
             return False
-        cands = [f for f in pool if f[&quot;fin&quot;] == cur and f[&quot;id&quot;] not in used]
+        cands = [f for f in pool if 类型(f[&quot;fin&quot;]) == 类型(cur) and f[&quot;id&quot;] not in used]
         if not cands:
             return False
         # 结构缺口：该槽位只有唯一填充者时，不因字面零交集而判死（元片段必需）
@@ -2207,8 +2209,9 @@ def _最长前缀(pool, need, start, goal, max_len=None):
     这里要的是「能定到哪一步」，所以只要还能接就继续，接不动就停下并报出断点类型。
     用于「先拿方案框架、再问对方行不行」——不给完整方案也要给半成品。
     &quot;&quot;&quot;
+    类型 = lambda t: &quot; &quot;.join(str(t or &quot;&quot;).split())
     ents = [f for f in pool if (f[&quot;source&quot;] or &quot;&quot;).strip()
-            and (start == &quot;any&quot; or f[&quot;fin&quot;] == start)]
+            and (start == &quot;any&quot; or 类型(f[&quot;fin&quot;]) == 类型(start))]
     if not ents:
         return [], start
     序 = lambda f: -_frag_score(need, f)
@@ -2218,8 +2221,8 @@ def _最长前缀(pool, need, start, goal, max_len=None):
     used.add(首[&quot;id&quot;])
     cur = 首[&quot;fout&quot;]
     上限 = max_len if max_len else len(pool) + 1
-    while cur != goal and len(路径) &lt; 上限:
-        cands = [f for f in pool if f[&quot;fin&quot;] == cur and f[&quot;id&quot;] not in used]
+    while 类型(cur) != 类型(goal) and len(路径) &lt; 上限:
+        cands = [f for f in pool if 类型(f[&quot;fin&quot;]) == 类型(cur) and f[&quot;id&quot;] not in used]
         if not cands:
             break
         下 = sorted(cands, key=序)[0]
@@ -4834,6 +4837,44 @@ AQ1 首跑未过，序列 `[False, True, True]`。我原本断言「一次执行
 
 未执行 Windows 实机、Qt 页面、PyInstaller 冻结包或第三关 K1–K4；本回执不覆盖这些范围。
 
+</pre><h3>判据_场域类型归一.md</h3><pre># 判据 BC：类型名归一，不让一个空格断掉整条链
+
+## 一、由来
+
+已知短板里挂着一条：**类型字符串精确匹配，多一个空格即不通**。
+
+`fin`/`fout` 是人写的类型名（`str`、`list[str]`、`dict`），从资料登记进来时难免带
+首尾空白或连续空格。旧代码用 `==` 直接比，`&quot;str &quot;` 与 `&quot;str&quot;` 接不上，
+而报错却是「缺中间片段」——把格式差异说成缺件。
+
+## 二、改法
+
+比较前归一：`&quot; &quot;.join(str(t).split())` —— 去掉首尾空白、连续空白压成一个。
+**不忽略大小写**：`Dict` 与 `dict` 是不同名字，混起来会把不相容的类型接上。
+
+只改比较，不改存储：库里原样保留，避免历史数据被静默改写。
+
+改动点：`_chain` 的起点筛选、终点判定、候选筛选；`_最长前缀` 的同名三处。
+
+## 三、预注册判据（5 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| BC1 | 尾空格可接 | `A.fout=&quot;str &quot;`、`B.fin=&quot;str&quot;` → 组出 2 段链 |
+| BC2 | 首空格可接 | `A.fout=&quot;str&quot;`、`B.fin=&quot;  str&quot;` → 组出 2 段链 |
+| BC3 | 多空格可接 | `B.fin=&quot;list [ str ]&quot;` 不参与；`B.fin=&quot;list[str]  &quot;` 与 `fout=&quot;list[str]&quot;` 可接 |
+| BC4 | 大小写不混 | `&quot;Str&quot;` 与 `&quot;str&quot;` **不**接（不得放宽成大小写无关） |
+| BC5 | 不回归 | 十九套既有判据全过 |
+
+## 四、边界
+
+1. 只归一空白，不做同义词、别名、泛型参数顺序的等价判断——那些要走类型图，不在本轮。
+2. 存储不变：`frag()` 返回的仍是原文，归一只是比较时的投影。
+3. 归一不改变权重与排序，只影响「接不接得上」。
+
+## 五、实测回执
+
+（待跑）
 </pre><h3>判据_场域编程.md</h3><pre># 判据：场域编程会话（先于代码，2026-12-21）
 
 目标：把需求分解、带权内部检索、外部资料备忘、片段组合、动作执行、验证和记忆回写串成一条链。

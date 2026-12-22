@@ -1085,25 +1085,27 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None):
     def usable(f):
         return 基表[f["id"]] > 0
 
+    类型 = lambda t: " ".join(str(t or "").split())   # 类型名归一：首尾空白去掉、连续空白压一个
     entries = [f for f in pool if (f["source"] or "").strip()
-               and (start == "any" or f["fin"] == start)]
+               and (start == "any" or 类型(f["fin"]) == 类型(start))]
     if not entries:
         return None, f"没有可作起点的片段（需要带 source 表达式；start={start}）"
     entries.sort(key=lambda f: -总(f))
     best = []
+    目标 = 类型(goal)
 
     def dfs(path, cur, used):
         nonlocal best
         计步[0] += 1
         if 计步[0] > 预算:   # 打断：不是链太深，而是分叉太多
             return False
-        if cur == goal:
+        if 类型(cur) == 目标:
             if not best or len(path) < len(best):
                 best = list(path)
             return True
         if 硬上限 and len(path) >= 硬上限:
             return False
-        cands = [f for f in pool if f["fin"] == cur and f["id"] not in used]
+        cands = [f for f in pool if 类型(f["fin"]) == 类型(cur) and f["id"] not in used]
         if not cands:
             return False
         # 结构缺口：该槽位只有唯一填充者时，不因字面零交集而判死（元片段必需）
@@ -1133,8 +1135,9 @@ def _最长前缀(pool, need, start, goal, max_len=None):
     这里要的是「能定到哪一步」，所以只要还能接就继续，接不动就停下并报出断点类型。
     用于「先拿方案框架、再问对方行不行」——不给完整方案也要给半成品。
     """
+    类型 = lambda t: " ".join(str(t or "").split())
     ents = [f for f in pool if (f["source"] or "").strip()
-            and (start == "any" or f["fin"] == start)]
+            and (start == "any" or 类型(f["fin"]) == 类型(start))]
     if not ents:
         return [], start
     序 = lambda f: -_frag_score(need, f)
@@ -1144,8 +1147,8 @@ def _最长前缀(pool, need, start, goal, max_len=None):
     used.add(首["id"])
     cur = 首["fout"]
     上限 = max_len if max_len else len(pool) + 1
-    while cur != goal and len(路径) < 上限:
-        cands = [f for f in pool if f["fin"] == cur and f["id"] not in used]
+    while 类型(cur) != 类型(goal) and len(路径) < 上限:
+        cands = [f for f in pool if 类型(f["fin"]) == 类型(cur) and f["id"] not in used]
         if not cands:
             break
         下 = sorted(cands, key=序)[0]

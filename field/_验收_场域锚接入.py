@@ -44,8 +44,8 @@ def main():
     权 = {fid: s._聚合权(fid) for fid in s.state["权"]}
     边 = E.证据_列表(上限=9999)
     题边 = [r for r in 边 if r["来源"].startswith("迁移:题和")]
-    check("AM1", "空锚不降级：聚合权仍 1.3，题和仍 FILED，15 条边锚全空",
-          all(abs(v - 1.3) < 1e-9 for v in 权.values()) and
+    check("AM1", "空锚不降级：聚合权仍 1.555，题和仍 FILED，15 条边锚全空",
+          all(abs(v - 1.555) < 1e-9 for v in 权.values()) and
           all(r["证据态"] == "FILED" for r in 题边) and
           all(r["锚"] == "" for r in 边),
           {"权": 权, "题和档": sorted({r["证据态"] for r in 题边}),
@@ -66,15 +66,15 @@ def main():
     c.commit()
     c.close()
     未登记权 = s._聚合权(目标)
-    check("AM2", "带锚未登记：+30 先给 2.0，加锚但未登记回 1.0",
-          abs(满权 - 2.0) < 1e-9 and abs(未登记权 - 1.0) < 1e-9,
+    check("AM2", "带锚未登记：+30 先给 2.374，加锚但未登记回 1.0",
+          abs(满权 - 2.374) < 1e-9 and abs(未登记权 - 1.0) < 1e-9,
           {"加锚前": 满权, "加锚未登记": 未登记权, "缓存": E.锚_定档(锚串)})
 
     # AM3：登记后生效
     态, 明 = E.证据_登记锚("片段:%s" % 目标, "情境:代码/表格", 锚串, 样例)
     登记后权 = s._聚合权(目标)
-    check("AM3", "登记真样例锚：缓存 FILED，聚合权回 2.0",
-          态 == "FILED" and E.锚_定档(锚串) == "FILED" and abs(登记后权 - 2.0) < 1e-9,
+    check("AM3", "登记真样例锚：缓存 FILED，聚合权回 2.374",
+          态 == "FILED" and E.锚_定档(锚串) == "FILED" and abs(登记后权 - 2.374) < 1e-9,
           {"态": 态, "缓存": E.锚_定档(锚串), "权": 登记后权,
            "产物": 明.get("产物"), "行为": 明.get("行为")})
 

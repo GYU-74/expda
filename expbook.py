@@ -1141,10 +1141,10 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
         只用于路径计分；候选准入与仲裁带宽仍用原 `基表`（含单字），
         否则「按逗号拆列」这类结构段会因二字零交集被筛掉，统计任务直接断链。
         """
-        if SEMANTIC:
-            return 基表[f["id"]]
-        词 = lambda s: {t for t in tok(s) if len(t) > 1}
         文本 = f"{f['name']} {f['need']}"
+        if SEMANTIC:
+            return sim(need, 文本)   # 语义模式下同样不含权重：加权交给 权差，避免 L 含权、H 双计
+        词 = lambda s: {t for t in tok(s) if len(t) > 1}
         return float(len(词(need) & 词(文本)))   # 不含片段权：权重是经验信号，归 H，不许改结构
 
     def 权差(f):

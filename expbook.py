@@ -1132,37 +1132,60 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
     if not entries:
         return None, f"没有可作起点的片段（需要带 source 表达式；start={start}）"
     entries.sort(key=lambda f: -总(f))
-    best = []
+    完链 = []
     目标 = 类型(goal)
 
+    def 净基(f):
+        """二字以上词元的基分：单字噪声太大——「求和」能白捡查询里「空行和重复行」的「和」。
+
+        只用于路径计分；候选准入与仲裁带宽仍用原 `基表`（含单字），
+        否则「按逗号拆列」这类结构段会因二字零交集被筛掉，统计任务直接断链。
+        """
+        if SEMANTIC:
+            return 基表[f["id"]]
+        词 = lambda s: {t for t in tok(s) if len(t) > 1}
+        文本 = f"{f['name']} {f['need']}"
+        return float(len(词(need) & 词(文本)))   # 不含片段权：权重是经验信号，归 H，不许改结构
+
+    def 权差(f):
+        """权重调制对净基分的增减，与联想/扩散同属经验分 H。"""
+        return 净基(f) * (max(0.0, float(f.get("_weight", 1.0))) - 1.0)
+
     def dfs(path, cur, used):
-        nonlocal best
         计步[0] += 1
-        if 计步[0] > 预算:   # 打断：不是链太深，而是分叉太多
-            return False
+        if 计步[0] > 预算:   # 预算截断：已见过的最优完整链照样交付，没找到才报没走完
+            return
         if 类型(cur) == 目标:
-            if not best or len(path) < len(best):
-                best = list(path)
-            return True
+            L = sum(净基(f) for f in path)          # 字面覆盖：这段链有多少内容与需求相关
+            H = sum(总(f) - 基表[f["id"]] + 权差(f) for f in path)  # 经验分：联想 + 扩散 + 权重
+            完链.append((list(path), L, H))
+            return
         if 硬上限 and len(path) >= 硬上限:
-            return False
+            return
         cands = [f for f in pool if 类型(f["fin"]) == 类型(cur) and f["id"] not in used]
         if not cands:
-            return False
+            return
         # 结构缺口：该槽位只有唯一填充者时，不因字面零交集而判死（元片段必需）
         唯一 = len(cands) == 1
         cands = [f for f in cands if 唯一 or usable(f)]
         cands.sort(key=lambda f: -总(f))
         for f in cands:
             used.add(f["id"]); path.append(f)
-            if dfs(path, f["fout"], used):
-                return True
+            dfs(path, f["fout"], used)
             path.pop(); used.discard(f["id"])
-        return False
 
     for e in entries:
-        if dfs([e], e["fout"], {e["id"]}):
-            return best, ""
+        dfs([e], e["fout"], {e["id"]})
+    if 完链:
+        # 判据 BG：首条命中奖励短路、学习分无差别求和奖励绕路，两者都被真实任务抓到过。
+        # 取舍分三步：1) 字面覆盖最高；2) 同覆盖取最短——长链没带来语义增益就不该绕；
+        # 3) 学习分（联想/扩散）只仲裁「同长、近义」的候选链（X3/AA4/BA3 的同槽替代），
+        #    不允许它给多绕的段加分——否则历史共现会把清洗任务也拉回「输出 JSON」老路。
+        Lmax = max(L for _, L, _ in 完链)
+        最短 = min(len(p) for p, L, _ in 完链 if L == Lmax)
+        竞争 = [(p, L, H) for p, L, H in 完链 if len(p) == 最短 and L >= Lmax - 仲裁带宽]
+        竞争.sort(key=lambda x: -(x[1] + x[2]))
+        return 竞争[0][0], ""
     if 计步[0] > 预算:
         return None, (f"场域集合在预算内没走完（{计步[0]} 步 > {预算}）：不是分叉多，"
                       f"是这一轮没收敛；所有候选都指向目标，放宽预算可继续")

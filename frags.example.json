@@ -35,5 +35,41 @@
     "fout": "str",
     "probe": "{'rows': 1}",
     "code": "import json\n\n\ndef emit_json(obj: dict) -> str:\n    return json.dumps(obj, ensure_ascii=False)\n"
+  },
+  {
+    "feature": "代码/表格",
+    "name": "按地区汇总金额",
+    "need": "按地区汇总金额 分组 求和",
+    "fin": "list[list[str]]",
+    "fout": "dict",
+    "probe": "[['地区', '月份', '金额'], ['东', '1', '10'], ['东', '2', '20']]",
+    "code": "def group_sum(rows: list[list[str]]) -> dict:\n    out = {}\n    for row in rows[1:]:\n        if len(row) >= 3:\n            out[row[0]] = out.get(row[0], 0) + int(row[2])\n    return out\n"
+  },
+  {
+    "feature": "代码/表格",
+    "name": "金额列求和",
+    "need": "金额列求和 汇总 合计",
+    "fin": "list[list[str]]",
+    "fout": "dict",
+    "probe": "[['地区', '月份', '金额'], ['东', '1', '10'], ['南', '2', '20']]",
+    "code": "def sum_amount(rows: list[list[str]]) -> dict:\n    return {\"total\": sum(int(r[2]) for r in rows[1:] if len(r) >= 3)}\n"
+  },
+  {
+    "feature": "代码/表格",
+    "name": "清洗空行与重复行",
+    "need": "清洗 空行 重复行 去重 清理",
+    "fin": "list[str]",
+    "fout": "list[str]",
+    "probe": "['a', '', 'a', 'b']",
+    "code": "def clean_lines(lines: list[str]) -> list[str]:\n    seen, out = set(), []\n    for line in lines:\n        s = line.strip()\n        if s and s not in seen:\n            seen.add(s)\n            out.append(s)\n    return out\n"
+  },
+  {
+    "feature": "代码/表格",
+    "name": "输出列表 JSON",
+    "need": "输出 列表 json 文本",
+    "fin": "list[str]",
+    "fout": "str",
+    "probe": "['a', 'b']",
+    "code": "import json\n\n\ndef emit_list(obj: list[str]) -> str:\n    return json.dumps(obj, ensure_ascii=False)\n"
   }
 ]

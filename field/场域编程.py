@@ -557,13 +557,21 @@ class 场域编程会话:
         待问只在两种硬情况下产生（见判据 AU 边界 3），其余放行给组合器试。
         """
         起点, 目标 = 望["起点"], 望["目标"]
+        # 预演必须和 compose 看同一批片段：compose 先按 feature 过滤，再跨域放宽。
+        # 之前这里直接用全库，会出现「问说走 A、切去走 B」——真实任务第 1 轮已抓到这个分歧。
+        功能 = 望.get("功能") or ""
+        池 = [f for f in pool if not 功能 or 功能 in (f.get("feature") or "")]
         链, 原因 = None, ""
         try:
-            链, 原因 = self.exp._chain(pool, need, 起点, 目标, max_len, None)
+            链, 原因 = self.exp._chain(池, need, 起点, 目标, max_len, None)
+            if not 链:   # 与 compose 的跨域放宽一致：按 feature 不通时放开全库
+                放宽, _ = self.exp._chain(pool, need, 起点, 目标, max_len, None)
+                if 放宽:
+                    链, 原因 = 放宽, "按功能未通，跨域放宽后接通"
         except Exception as exc:
             链, 原因 = None, str(exc)
         回路 = {"通": bool(链), "预演链": [f.get("name") for f in (链 or [])],
-                "上限": max_len if max_len else "不限", "原因": 原因}
+                "上限": max_len if max_len else "不限", "原因": 原因, "同池": len(池)}
         入 = {x["名称"] for x in 闻["内部"]}
         出 = {x["名称"] for x in 闻["外部"] if x.get("名称")}
         交叉 = {"内部数": len(入), "外部数": len(出),
@@ -571,7 +579,7 @@ class 场域编程会话:
                 "仅外部": sorted(出 - 入), "一致": bool(入 & 出)}
         待问 = []
         if not 回路["通"]:
-            前缀, 断点 = self.exp._最长前缀(pool, need, 起点, 目标, max_len)
+            前缀, 断点 = self.exp._最长前缀(池, need, 起点, 目标, max_len)
             框架 = {"已定": [f.get("name") for f in (前缀 or [])],
                     "缺口": (None if 断点 == 目标 else
                              {"类型": 断点, "说明": "从 %s 接不下去" % 断点})}
@@ -582,7 +590,7 @@ class 场域编程会话:
                 "类别": 望["类别"], "起点": 起点, "目标": 目标,
                 "断言数": 望["断言数"]}
         if not 回路["通"]:
-            有起点 = (起点 == "any") or any(f.get("fin") == 起点 for f in pool)
+            有起点 = (起点 == "any") or any(f.get("fin") == 起点 for f in 池)
             if not 有起点:
                 待问.append({"类": "缺起点",
                              "问": "没有任何片段的输出类型等于 %s；请给一个起点表达式，"

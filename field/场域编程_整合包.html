@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、expbook 上游 35/35。</p><h3>场域编程.py（1065 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、expbook 上游 35/35。</p><h3>场域编程.py（1073 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -557,13 +557,21 @@ class 场域编程会话:
         待问只在两种硬情况下产生（见判据 AU 边界 3），其余放行给组合器试。
         &quot;&quot;&quot;
         起点, 目标 = 望[&quot;起点&quot;], 望[&quot;目标&quot;]
+        # 预演必须和 compose 看同一批片段：compose 先按 feature 过滤，再跨域放宽。
+        # 之前这里直接用全库，会出现「问说走 A、切去走 B」——真实任务第 1 轮已抓到这个分歧。
+        功能 = 望.get(&quot;功能&quot;) or &quot;&quot;
+        池 = [f for f in pool if not 功能 or 功能 in (f.get(&quot;feature&quot;) or &quot;&quot;)]
         链, 原因 = None, &quot;&quot;
         try:
-            链, 原因 = self.exp._chain(pool, need, 起点, 目标, max_len, None)
+            链, 原因 = self.exp._chain(池, need, 起点, 目标, max_len, None)
+            if not 链:   # 与 compose 的跨域放宽一致：按 feature 不通时放开全库
+                放宽, _ = self.exp._chain(pool, need, 起点, 目标, max_len, None)
+                if 放宽:
+                    链, 原因 = 放宽, &quot;按功能未通，跨域放宽后接通&quot;
         except Exception as exc:
             链, 原因 = None, str(exc)
         回路 = {&quot;通&quot;: bool(链), &quot;预演链&quot;: [f.get(&quot;name&quot;) for f in (链 or [])],
-                &quot;上限&quot;: max_len if max_len else &quot;不限&quot;, &quot;原因&quot;: 原因}
+                &quot;上限&quot;: max_len if max_len else &quot;不限&quot;, &quot;原因&quot;: 原因, &quot;同池&quot;: len(池)}
         入 = {x[&quot;名称&quot;] for x in 闻[&quot;内部&quot;]}
         出 = {x[&quot;名称&quot;] for x in 闻[&quot;外部&quot;] if x.get(&quot;名称&quot;)}
         交叉 = {&quot;内部数&quot;: len(入), &quot;外部数&quot;: len(出),
@@ -571,7 +579,7 @@ class 场域编程会话:
                 &quot;仅外部&quot;: sorted(出 - 入), &quot;一致&quot;: bool(入 &amp; 出)}
         待问 = []
         if not 回路[&quot;通&quot;]:
-            前缀, 断点 = self.exp._最长前缀(pool, need, 起点, 目标, max_len)
+            前缀, 断点 = self.exp._最长前缀(池, need, 起点, 目标, max_len)
             框架 = {&quot;已定&quot;: [f.get(&quot;name&quot;) for f in (前缀 or [])],
                     &quot;缺口&quot;: (None if 断点 == 目标 else
                              {&quot;类型&quot;: 断点, &quot;说明&quot;: &quot;从 %s 接不下去&quot; % 断点})}
@@ -582,7 +590,7 @@ class 场域编程会话:
                 &quot;类别&quot;: 望[&quot;类别&quot;], &quot;起点&quot;: 起点, &quot;目标&quot;: 目标,
                 &quot;断言数&quot;: 望[&quot;断言数&quot;]}
         if not 回路[&quot;通&quot;]:
-            有起点 = (起点 == &quot;any&quot;) or any(f.get(&quot;fin&quot;) == 起点 for f in pool)
+            有起点 = (起点 == &quot;any&quot;) or any(f.get(&quot;fin&quot;) == 起点 for f in 池)
             if not 有起点:
                 待问.append({&quot;类&quot;: &quot;缺起点&quot;,
                              &quot;问&quot;: &quot;没有任何片段的输出类型等于 %s；请给一个起点表达式，&quot;
@@ -5466,4 +5474,83 @@ v1|源=MZP2双层样例.家语:9498518f8eb3|工具=编码器_b2135.elf:b21353057
 它**不证明**编码器本身无缺陷，也不证明 MZP2 格式设计正确——家档原话就是「FULL 只对声明范围有效」。
 所以 `FILED` 不是「可信」，只是「这段话说得清、算得回」。
 
+</pre><h3>判据_场域预演同池.md</h3><pre># 判据 AZ：预演与执行必须看同一批片段
+
+## 一、由来（真实任务跑出来的，不是我想出来的）
+
+用真实任务跑（销售表 5 行 3 列，统计行列并输出 JSON），第 1 轮出现：
+
+```
+话术（问的预演）  读文本并按行拆分 → 统计日志行与告警 → 输出 JSON
+实际（compose）   读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON
+```
+
+**它说要做 A，实际做了 B。** 这正是我上一轮宣称「预演链与实际执行链完全一致」的反例——
+AU4 只在一个场景验过，不能推及全部。
+
+## 二、根因
+
+| 侧 | 池子 |
+|---|---|
+| `compose` | `pool = [f for f in allf if not feature or feature in f[&quot;feature&quot;]]` → **按 feature 过滤** |
+| `_问`（旧） | 直接拿场域的全量 `pool` → **不过滤** |
+
+两个池子不同，同一需求自然选出不同链。第 2 轮看似一致，是因为第 1 轮成功后写了联想边，
+排序碰巧对上，不是机制修好了。
+
+## 三、改法
+
+`_问` 复刻 compose 的选池逻辑，一步不差：
+
+1. 先按 `望.功能` 过滤：`池 = [f for f in pool if 功能 in f[&quot;feature&quot;]]`
+2. 按 `池` 找链；
+3. 不通则**跨域放宽**回全库再找一次（compose 的 `assoc` fallback）；
+4. 框架（`_最长前缀`）与「有无起点」判断也一律用 `池`。
+
+`回路` 新增 `同池` 字段，记录预演实际看到的片段数，便于对照。
+
+## 四、预注册判据（4 项）
+
+| 编号 | 判据 | 通过标准 |
+|---|---|---|
+| AZ1 | 真实任务链一致 | 销售表任务首轮：`回路.预演链 == 实际片段名列表`，逐段相等 |
+| AZ2 | 不超范围选片 | 造跨 feature 陷阱：全库有更高分中间片段但属别的 feature → 预演链**不得**含它 |
+| AZ3 | 跨域放宽一致 | feature 内不通、全库通时，预演报「通」且实际也通（不能预演说不行、实际却行） |
+| AZ4 | 不回归 | 十七套既有判据全过 |
+
+## 五、边界
+
+1. 预演与执行仍是**两次独立 `_chain` 调用**。本轮只保证「同一批片段、同一套放宽规则」，
+   不保证并发写入下的瞬时一致（同一轮内无写入，风险低）。
+2. `同池` 只作对照，不参与判定。
+
+## 六、实测回执
+
+3/3 全过。**AZ2 是硬证据**——同一新库上两种池子的结果：
+
+```
+全库链  读文本并按行拆分 → 统计日志行与告警 → 输出 JSON     ← 旧 bug 时预演走的就是这条
+池链    读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON
+预演    读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON
+实际    读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON
+```
+
+全库链确实≠池链，说明分歧真实存在；修复后预演取池链，与实际逐段相等。
+
+真实任务复验（销售表 5 行 3 列，跑两轮）：
+
+```
+第1轮 状态=已验证
+话术  方案已通（读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON），我这就做
+片段链 读文本并按行拆分 → 按逗号拆列 → 统计行列数 → 输出 JSON
+第2轮 状态=已验证  片段权 1.0 → 1.1（成功一次 +0.1，聚合权实测升）
+```
+
+全量回归：场域 18 套 167 项 + 上游 35 项 = **202 项全过**。
+
+### 这件事的教训（写进判据，防止重犯）
+
+AU4 当时只在一个场景验了「预演链 == 实际链」，就写成了通则。真实任务一跑就破。
+**单场景通过不等于机制成立**——预演与执行分属两条代码路径，必须用「两条路径在同一条件下
+产出相同结果」来验，而不是拿一次巧合当证明。
 </pre></html>

@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、类型归一 5/5、时钟传参 4/4、步级校验 6/6、同义词表 4/4、真实扩样 5/5、失败重规划 6/6、权重增长 7/7、复现 6/6、无意识公式 6/6、扩样二 5/5、片段打分健壮性 7/7、多链合并 9/9、expbook 上游 35/35。</p><h3>场域编程.py（1334 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、类型归一 5/5、时钟传参 4/4、步级校验 6/6、同义词表 4/4、真实扩样 5/5、失败重规划 6/6、权重增长 7/7、复现 6/6、无意识公式 6/6、扩样二 5/5、片段打分健壮性 7/7、多链合并 9/9、expbook 上游 35/35。</p><h3>场域编程.py（1335 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -834,13 +834,14 @@ class 场域编程会话:
             步级s.append({&quot;第几条&quot;: k, &quot;记录&quot;: 记录})
             if 坏:
                 不通.append({&quot;第几条&quot;: k, &quot;段&quot;: 坏[0].get(&quot;段&quot;), &quot;名称&quot;: 坏[0].get(&quot;名称&quot;),
-                             &quot;原因&quot;: &quot;第 %d 段预跑断了：%s&quot;
-                                     % (坏[0].get(&quot;段&quot;), 坏[0].get(&quot;错误&quot;))})
+                             &quot;原因&quot;: &quot;第 %d 段「%s」预跑断了：%s&quot;
+                                     % (坏[0].get(&quot;段&quot;), 坏[0].get(&quot;名称&quot;),
+                                        (坏[0].get(&quot;错误&quot;) or &quot;&quot;).strip())})
             elif 值 is None:
                 不通.append({&quot;第几条&quot;: k, &quot;原因&quot;: &quot;预跑没拿到产出（末段是顶层语句片段或断过）&quot;})
             产出s.append(值)
         if 不通:
-            原因 = &quot;；&quot;.join(&quot;第 %d 条%s&quot; % (x[&quot;第几条&quot;], x[&quot;原因&quot;]) for x in 不通)
+            原因 = &quot;；&quot;.join(&quot;第 %d 条子链%s&quot; % (x[&quot;第几条&quot;], x[&quot;原因&quot;]) for x in 不通)
             memo[&quot;状态&quot;] = &quot;待问&quot;
             memo[&quot;多链&quot;] = {&quot;子需求&quot;: 子, &quot;不通&quot;: 不通, &quot;步级&quot;: 步级s}
             self._动作(&quot;多链预跑&quot;, 原因, False)
@@ -4902,9 +4903,13 @@ AY3 里澄清改目标后，状态是 **「失败」**，不是「已验证」�
 | BO6 | 合并成功 → 5 片权重齐涨 `+0.277`，含两条子链各自的终结片段 | 通过 |
 | BO7 | 断言改为 `regex:&quot;不存在的键&quot;` → 状态=失败，5 片齐降（不半记） | 通过 |
 | BO8 | 六条子需求 → 已拒绝，「必须是 2–5 条」 | 通过 |
-| BO9 | 两条子链各有步级记录（4 段 / 4 段），逐段未失败 | 通过 |
+| BO8 | 某条子链第 2 段炸（同槽唯一填充者，重规划无从替换）→ 待问，「第 1 条子链第 2 段「炸开拆列」预跑断了：ValueError: 注入故障」，`片段=[]` | 通过 |
+| BO9 | 子需求 1 条、6 条 → 都「已拒绝」并说明「必须是 2–5 条」 | 通过 |
 
-回归：场域 **31 套 241 项** + expbook 上游 35 = **276 项全过**。
+补充（不单列编号）：BO1 那轮两条子链各有 4 段步级记录、逐段未失败——
+说明「逐条预跑到产出」确实跑过，不是只做了类型推演。
+
+回归：场域 **31 套 242 项** + expbook 上游 35 = **277 项全过**。
 
 **两条口径细节，必须在实现里保留**：
 

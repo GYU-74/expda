@@ -21,6 +21,7 @@ from datetime import datetime
 MAGIC = b"MZP2"
 END = b"MZEND"
 口径 = "KU-MOL/v0.2⊕家档v1.0"
+像宽, 像高 = 1000, 940   # 固定画布：同一份 .mzp2 各帧同尺寸（官方回放器按底景层尺寸合成）
 
 _字体候选 = [
     "/usr/share/fonts/opentype/noto-cjk-otf/NotoSansCJKsc-Regular.otf",
@@ -98,10 +99,9 @@ def 画状态卡(state, 档号, sha, 时间串, 字节数=None):
     权行 = sorted(权.items(), key=lambda kv: (-float(kv[1] if isinstance(kv[1], (int, float)) else 1.0), str(kv[0])))[:10]
     指纹行 = list(((state.get("复现") or {}).get("代码") or {}).items())[:8]
 
-    W, pad, 行高 = 1000, 36, 34
+    W, pad, 行高 = 像宽, 36, 34
     标题高 = 96
-    # 固定画布：同一份 .mzp2 的各帧必须同尺寸（官方回放器按底景层尺寸合成）
-    H = 940
+    H = 像高
 
     img = Image.new("RGB", (W, H), "#f7f9fb")
     dr = ImageDraw.Draw(img)
@@ -289,6 +289,134 @@ def _像信息自正本(md, 像目录):
     raise ValueError("正本缺少像指针")
 
 
+def _读像帧(path):
+    """读一份 .mzp2 并按尾账合成最新一帧（只读，不改像件）。"""
+    from PIL import Image
+    latest, _, _ = _读尾账(path)
+    if 0 not in latest:
+        raise ValueError("像件缺底景层：%s" % path)
+    W, H = _段画面(_读段(path, latest[0][0])[2])
+    img = Image.new("RGB", (W, H), "#000000")
+    for lid in sorted(latest):
+        raw = _读段(path, latest[lid][0])[2]
+        nrect = struct.unpack("<H", raw[:2])[0]
+        p = 2
+        for _ in range(nrect):
+            x, y, w, h = struct.unpack("<HHHI", raw[p:p + 10])
+            p += 10
+            zl = struct.unpack("<I", raw[p:p + 4])[0]
+            p += 4
+            tile = Image.frombytes("RGB", (w, h), zlib.decompress(raw[p:p + zl]))
+            p += zl
+            img.paste(tile, (x, y))
+    return img
+
+
+def _归画布(img, W=像宽, H=像高):
+    """把旧帧归到固定画布：不够大的补底，超框的等比缩小（返回 img, 是否缩过）。"""
+    from PIL import Image
+    rgb = img.convert("RGB")
+    if rgb.size == (W, H):
+        return rgb, False
+    bg = Image.new("RGB", (W, H), "#f7f9fb")
+    w, h = rgb.size
+    if w <= W and h <= H:
+        bg.paste(rgb, (0, 0))
+        return bg, False
+    k = min(W / float(w), H / float(h))
+    small = rgb.resize((max(1, int(w * k)), max(1, int(h * k))), Image.LANCZOS)
+    bg.paste(small, (0, 0))
+    return bg, True
+
+
+def 迁移旧像(根, 归档=True):
+    """把旧版「每版一份 像/场状态_vNNNN_<sha>.mzp2」迁进同一份 像/场状态.mzp2。
+
+    按正本版本顺序读旧像帧 → 首帧底景层0、其后动面层1帧递增；旧正本的像指针
+    （档头指 / attachment_refs / file_hashes / P 行）改写为新指针并留迁移流水
+    （记录旧正本 sha 与旧像 sha）；旧像件移到 像/旧版归档/（不删）。可重入：
+    已指向 场状态.mzp2 的正本跳过，第二次调用不叠帧。
+    """
+    根 = os.path.abspath(根)
+    正本目录 = os.path.join(根, "正本")
+    像目录 = os.path.join(根, "像")
+    归档目录 = os.path.join(像目录, "旧版归档")
+    if not os.path.isdir(正本目录):
+        raise FileNotFoundError(正本目录)
+    os.makedirs(像目录, exist_ok=True)
+    目标像 = os.path.join(像目录, "场状态.mzp2")
+    已有 = sorted(n for n in os.listdir(正本目录)
+                  if n.startswith("家档正本_v") and n.endswith(".md"))
+    记录 = []
+    for name in 已有:
+        md_path = os.path.join(正本目录, name)
+        md = open(md_path, encoding="utf-8").read()
+        if "像=像/场状态.mzp2｜层=" in md and "｜帧=" in md:
+            continue
+        m = re.search(r"像=像/([^｜\n]+)｜层=\d+（[^）]*）｜画面=\d+×\d+｜抽件钉=([0-9a-f]{16})", md)
+        if not m:
+            continue
+        old_name = m.group(1)
+        old_path = os.path.join(像目录, old_name)
+        if not os.path.isfile(old_path):
+            alt = os.path.join(归档目录, old_name)
+            if os.path.isfile(alt):
+                old_path = alt
+            else:
+                raise FileNotFoundError(old_path)
+        old_sha = 钉(open(old_path, "rb").read())
+        img, 缩 = _归画布(_读像帧(old_path))
+        info = 叠像(目标像, img)
+        newptr = ("像=像/场状态.mzp2｜层=%d（%s）｜帧=%d｜画面=%d×%d｜段钉=%s｜偏移=%d｜"
+                  "说明=像只记屏，不作文字正本"
+                  % (info["层"], "底景" if info["层"] == 0 else "动面", info["帧"],
+                     像宽, 像高, info["段钉"], info["偏移"]))
+        out_lines = []
+        for ln in md.splitlines():
+            if ln.startswith("像=像/"):
+                out_lines.append(newptr)
+            elif ln.startswith("attachment_refs=像/"):
+                out_lines.append("attachment_refs=像/场状态.mzp2#层%d帧%d" % (info["层"], info["帧"]))
+            elif ln.startswith("file_hashes="):
+                out_lines.append(re.sub(r"｜像(?:段)?:[0-9a-f]+", "｜像段:%s" % info["段钉"], ln))
+            else:
+                out_lines.append(ln.replace("像/" + old_name, "像/场状态.mzp2"))
+        new_md = "\n".join(out_lines) + ("\n" if md.endswith("\n") else "")
+        临时 = md_path + ".tmp"
+        with open(临时, "w", encoding="utf-8") as f:
+            f.write(new_md)
+        os.replace(临时, md_path)
+        归档到 = None
+        if 归档:
+            os.makedirs(归档目录, exist_ok=True)
+            归档到 = os.path.join(归档目录, old_name)
+            if os.path.isfile(归档到):
+                if 钉(open(归档到, "rb").read()) != old_sha:
+                    raise ValueError("归档已存在且摘要不符：%s" % 归档到)
+                os.remove(old_path)
+            else:
+                os.replace(old_path, 归档到)
+        记录.append({"正本": name, "旧像": old_name, "旧像sha256": old_sha,
+                     "原正本sha256": 钉(md.encode("utf-8")),
+                     "新正本sha256": 钉(new_md.encode("utf-8")),
+                     "层": info["层"], "帧": info["帧"], "画面": info["画面"],
+                     "偏移": info["偏移"], "段钉": info["段钉"], "缩过": 缩,
+                     "归档": 归档到})
+    if 记录:
+        记录路径 = os.path.join(正本目录, "迁移记录_旧像叠层.json")
+        旧记录 = []
+        if os.path.isfile(记录路径):
+            try:
+                旧记录 = json.load(open(记录路径, encoding="utf-8")).get("记录", [])
+            except Exception:
+                旧记录 = []
+        with open(记录路径, "w", encoding="utf-8") as f:
+            json.dump({"时间": int(time.time()), "像": "像/场状态.mzp2",
+                       "说明": "旧版每版一份像件 → 同一份 .mzp2 叠层（首帧底景层0，其后动面层1帧递增）",
+                       "记录": 旧记录 + 记录}, f, ensure_ascii=False, indent=2)
+    return {"迁移": len(记录), "像": 目标像, "记录": 记录}
+
+
 def 转场状态(场状态路径, 输出根=None):
     """场状态.json → KU-MOL 正本 + 原质冷存 + 分子像 .mzp2。返回产物信息。
 
@@ -450,9 +578,20 @@ def 转场状态(场状态路径, 输出根=None):
 def main():
     import argparse
     ap = argparse.ArgumentParser(description="场状态.json → KU-MOL 正本 + 分子像 .mzp2")
-    ap.add_argument("场状态", help="场状态.json 路径")
+    ap.add_argument("场状态", nargs="?", default=None, help="场状态.json 路径")
     ap.add_argument("--out", default=None, help="输出根目录（默认同目录）")
+    ap.add_argument("--迁移根", default=None, help="把旧版每版一份 .mzp2 迁进 像/场状态.mzp2")
     a = ap.parse_args()
+    if a.迁移根:
+        r = 迁移旧像(a.迁移根)
+        print("迁移", r["迁移"], "帧 →", r["像"])
+        for rec in r["记录"]:
+            print("  %s → 层%d帧%d 段钉 %s 偏移 %d%s"
+                  % (rec["旧像"], rec["层"], rec["帧"], rec["段钉"], rec["偏移"],
+                     "（缩过）" if rec.get("缩过") else ""))
+        return
+    if not a.场状态:
+        ap.error("需要 场状态.json 路径，或 --迁移根 <根目录>")
     r = 转场状态(a.场状态, a.out)
     print("档号", r["档号"], "版本", r["版本"], "新写" if r["新写"] else "已存在同版")
     print("正本", r["正本"])

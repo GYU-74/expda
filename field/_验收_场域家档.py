@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """判据 BT：场状态.json → KU-MOL 正本（五层：O/M/A/V/P）＋ 分子像 .mzp2。"""
+import copy
 import glob
 import hashlib
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -155,6 +157,61 @@ cp2 = subprocess.run([sys.executable, 回放, 像, "--outdir", outdir],
    "BT13 同一份 .mzp2 追加动面(层1帧1)，不新建像文件，旧段不删",
    "像数=%d 帧=%s 账=%s" % (像文件数, info2["帧"],
                             cp2.stdout.splitlines()[0] if cp2.stdout else cp2.stderr[:80]))
+
+# ---------- BT14 旧版每版一份 .mzp2 → 迁移成同一份叠层 ----------
+根旧 = os.path.join(td, "旧版")
+os.makedirs(os.path.join(根旧, "正本"), exist_ok=True)
+os.makedirs(os.path.join(根旧, "像"), exist_ok=True)
+scratch = os.path.join(td, "旧版生成scratch")
+state_now = json.loads(open(st_path, encoding="utf-8").read())
+旧状态 = [state_now, copy.deepcopy(state_now)]
+旧状态[1]["哈希维数"] = 1024
+旧像名, 旧正本名 = [], []
+for i, st in enumerate(旧状态, 1):
+    sp = os.path.join(td, "旧态%d.json" % i)
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=2)
+    r0 = 场域家档.转场状态(sp, scratch)
+    md = open(r0["正本"], encoding="utf-8").read()
+    raw = open(sp, "rb").read()
+    sha = 场域家档.钉(raw)
+    img = 场域家档.画状态卡(st, r0["档号"], sha, "2026-01-01 00:00:0%d" % i, 字节数=len(raw))
+    img = img.crop((0, 0, 1000, 600 if i == 1 else 640))
+    oldname = "场状态_v%04d_%s.mzp2" % (i, sha[:8])
+    oldpath = os.path.join(根旧, "像", oldname)
+    场域家档.写像(oldpath, img)
+    oldsha = 场域家档.钉(open(oldpath, "rb").read())[:16]
+    oldptr = ("像=像/%s｜层=0（底景）｜画面=%d×%d｜抽件钉=%s｜说明=像只记屏，不作文字正本"
+              % (oldname, img.width, img.height, oldsha))
+    md2 = re.sub(r"^像=像/.*$", oldptr, md, flags=re.M)
+    md2 = re.sub(r"^attachment_refs=像/.*$", "attachment_refs=像/" + oldname, md2, flags=re.M)
+    md2 = re.sub(r"｜像段:[0-9a-f]+", "｜像:" + oldsha, md2)
+    md2 = md2.replace("像/场状态.mzp2", "像/" + oldname)
+    mdname = "家档正本_v%04d_%s.md" % (i, sha[:8])
+    with open(os.path.join(根旧, "正本", mdname), "w", encoding="utf-8") as f:
+        f.write(md2)
+    旧像名.append(oldname)
+    旧正本名.append(mdname)
+
+迁移 = 场域家档.迁移旧像(根旧)
+mono旧 = os.path.join(根旧, "像", "场状态.mzp2")
+归档数 = len(glob.glob(os.path.join(根旧, "像", "旧版归档", "*.mzp2")))
+现在像数 = len(glob.glob(os.path.join(根旧, "像", "*.mzp2")))
+cp3 = subprocess.run([sys.executable, 回放, mono旧, "--outdir", outdir],
+                     capture_output=True, text=True, timeout=120)
+md迁1 = open(os.path.join(根旧, "正本", 旧正本名[0]), encoding="utf-8").read()
+md迁2 = open(os.path.join(根旧, "正本", 旧正本名[1]), encoding="utf-8").read()
+ledger = os.path.join(根旧, "正本", "迁移记录_旧像叠层.json")
+迁账 = json.load(open(ledger, encoding="utf-8"))["记录"] if os.path.isfile(ledger) else []
+迁移2 = 场域家档.迁移旧像(根旧)
+判(迁移["迁移"] == 2 and 现在像数 == 1 and 归档数 == 2
+   and cp3.returncode == 0 and "层账：{0: 0, 1: 1}" in cp3.stdout and "1000×940" in cp3.stdout
+   and "层=0（底景）｜帧=0" in md迁1 and "层=1（动面）｜帧=1" in md迁2
+   and 旧像名[0] not in md迁1 and 旧像名[1] not in md迁2
+   and len(迁账) == 2 and 迁账[0]["旧像sha256"] == _sha(os.path.join(根旧, "像", "旧版归档", 旧像名[0]))
+   and 迁移2["迁移"] == 0,
+   "BT14 旧版每版一份像 → 迁成同一份叠层（归档旧像、改写指针、可重入）",
+   "迁%d 归档%d 像数%d 再迁%d" % (迁移["迁移"], 归档数, 现在像数, 迁移2["迁移"]))
 
 print("合计 通过 %d / 未过 %d" % (通过, 未过))
 sys.exit(0 if 未过 == 0 else 1)

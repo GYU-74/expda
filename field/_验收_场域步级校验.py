@@ -90,10 +90,10 @@ def 链(炸):
    "BE4 步级失败不改动作，只在话术里点名第 3 段",
    {"动作": 切.get("动作"), "话术": 话})
 
-权前 = {f["id"]: S._聚合权(f["id"]) for f in S.exp.frag(含码=False)}
+权前 = {f["id"]: S._记忆权(f["id"])["维"] for f in S.exp.frag(含码=False)}
 S._切({"类别": "数据统计"}, {"首选": None}, 假问)
-权后 = {f["id"]: S._聚合权(f["id"]) for f in S.exp.frag(含码=False)}
-判(权前 == 权后, "BE4b 步级失败不动任何片段权",
+权后 = {f["id"]: S._记忆权(f["id"])["维"] for f in S.exp.frag(含码=False)}
+判(权前 == 权后, "BE4b 步级失败不动任何片段记忆权证词",
    {"变动": [k for k in 权前 if 权前[k] != 权后.get(k)]})
 
 print("\n合计 通过 %d / 未过 %d" % (通过, 未过))

@@ -1072,10 +1072,41 @@ def _frag_score(need, f):
     # 池里可能有外部资料拼出来的候选：字段不全不能让整轮崩（判据 BM）。
     text = "%s %s" % (f.get("name") or "", f.get("need") or "")
     base = sim(need, text) if SEMANTIC else float(len(tok(need) & tok(text)))
+    # 判据 BX：多维权 `_work` 只作不等式门（词面>0 或 激发>0 才准入），不合成总分。
+    if isinstance(f.get("_work"), dict):
+        w = f["_work"]
+        gate = 1.0 if (float(w.get("词面", 0.0)) > 0.0 or int(w.get("激发", 0)) > 0) else 0.0
+        return base * gate
     # 不能用 `f.get("_weight") or 1.0`：那会把 0.0 一并吞成 1.0，压权到零就失效了。
     w = f.get("_weight", 1.0)
     w = 1.0 if w is None else float(w)
     return base * max(0.0, w)
+
+
+def _工作层(pool):
+    """多维工作权 → 并列层序号（不等式占优分层，不合成加权总分）。
+
+    只对带 `_work` 的候选生效；同层同分时由 `_chain` 既有次键决定。
+    """
+    rows = [f for f in pool if isinstance(f.get("_work"), dict)]
+    if not rows:
+        return {}
+    def 向(f):
+        w = f["_work"]
+        return tuple(float(w.get(k, 0.0)) for k in sorted(w))
+    向表 = {id(f): 向(f) for f in rows}
+    def 占优(a, b):
+        return all(x >= y for x, y in zip(a, b)) and any(x > y for x, y in zip(a, b))
+    层, 剩, 出 = 0, list(rows), {}
+    while 剩:
+        顶 = [f for f in 剩 if not any(o is not f and 占优(向表[id(o)], 向表[id(f)])
+                                      for o in 剩)]
+        for f in 顶:
+            出[f["id"]] = 层
+        顶们 = {id(f) for f in 顶}
+        剩 = [f for f in 剩 if id(f) not in 顶们]
+        层 += 1
+    return 出
 
 
 def _frag_sig(f):
@@ -1131,11 +1162,14 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
         return 基表[f["id"]] > 0
 
     类型 = lambda t: " ".join(str(t or "").split())   # 类型名归一：首尾空白去掉、连续空白压一个
+    工层 = _工作层(pool)
     entries = [f for f in pool if (f["source"] or "").strip()
                and (start == "any" or 类型(f["fin"]) == 类型(start))]
     if not entries:
         return None, f"没有可作起点的片段（需要带 source 表达式；start={start}）"
-    entries.sort(key=lambda f: -总(f))
+    entries.sort(key=lambda f: (-总(f), 工层.get(f["id"], 0),
+                               -float((f.get("_work") or {}).get("词面", 0.0))
+                               if isinstance(f.get("_work"), dict) else 0.0))
     完链 = []
     目标 = 类型(goal)
     # 判据 BU：结构距离——从各类型反向 BFS 到目标类型要走几步（只认类型边）。
@@ -1199,7 +1233,8 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
         cands = [f for f in cands if 唯一 or usable(f)]
         # 判据 BU：同分按「离目标类型的结构距离 → 名称/需求更短 → id」排序，
         # 不再让库插入序决定谁先被选（旧：同分稳定排序保留库序）。
-        cands.sort(key=lambda f: (-总(f), 距离.get(类型(f["fout"]), 1 << 20),
+        cands.sort(key=lambda f: (-总(f), 工层.get(f["id"], 0),
+                                  距离.get(类型(f["fout"]), 1 << 20),
                                   len(f.get("name") or ""), len(f.get("need") or ""), f["id"]))
         # 判据 BU：结构剪枝——中间类型不许绕回已走过的（挡住 A→B→A 刷分环），
         # 自环（fin/fout 同类型，如清洗片）最多连挂 2 片（够叠清洗，挡 44 段长链）。
@@ -1419,7 +1454,14 @@ def _选池(feature="", allow_unprobed=False, weights=None, 含码=True):
     """
     allf = [f for f in frag(含码=含码) if allow_unprobed or f["probed"] != 2]
     if weights:
-        allf = [{**f, "_weight": float(weights.get(f["id"], 1.0))} for f in allf]
+        out = []
+        for f in allf:
+            w = weights.get(f["id"], 1.0)
+            if isinstance(w, dict):   # 判据 BX：多维权并列，不压成标量
+                out.append({**f, "_work": dict(w), "_weight": 1.0})
+            else:
+                out.append({**f, "_weight": float(w)})
+        allf = out
     pool = [f for f in allf if not feature or feature in (f["feature"] or "")]
     return pool, allf
 

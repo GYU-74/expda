@@ -67,8 +67,8 @@ S3, _ = 新会话("ba3_")
 同槽 = [f["name"] for f in 池3 if f["fin"] == "list[str]"]
 链不压, _ = S3.exp._chain(池3, 需求, "any", "str", None, None)
 名不压 = [f["name"] for f in (链不压 or [])]
-调 = {f["id"]: 1.0 for f in 池3}
-调[甲["id"]] = 0.0
+调 = {f["id"]: {"词面": 1.0, "外部": 0.0, "激发": 1} for f in 池3}
+调[甲["id"]] = {"词面": 0.0, "外部": 0.0, "激发": 0}
 池压, _ = S3.exp._选池("代码/表格", False, 调, 含码=False)
 链压, _ = S3.exp._chain(池压, 需求, "any", "str", None, None)
 名压 = [f["name"] for f in (链压 or [])]

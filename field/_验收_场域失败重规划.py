@@ -69,7 +69,7 @@ _, 记3 = expbook.重规划([首, 拆行, 炸, 收], [首, 拆行, 炸, 收] + �
 expbook.DB = os.path.join(td, "t.db")
 S = 场域编程.场域编程会话(td)
 断言 = [r'regex:"rows"\s*:\s*3', r'regex:"cols"\s*:\s*2']
-权前 = {f["id"]: S._聚合权(f["id"]) for f in S.exp.frag(含码=False)}
+权前 = {f["id"]: S._记忆权(f["id"])["维"] for f in S.exp.frag(含码=False)}
 r = S.执行("统计表格行列并输出 JSON", 断言, 输入=数据)
 g = r.get("策略组") or {}
 预演 = ((g.get("问") or {}).get("回路") or {}).get("预演链") or []
@@ -78,11 +78,11 @@ g = r.get("策略组") or {}
    "BH4 预演链与实际链逐段相等（本轮无需替换）",
    {"预演": 预演, "实际": 实际})
 
-权后 = {f["id"]: S._聚合权(f["id"]) for f in S.exp.frag(含码=False)}
+权后 = {f["id"]: S._记忆权(f["id"])["维"] for f in S.exp.frag(含码=False)}
 # 重规划是纯预跑：单独再跑一次，权不得因此变动
 _, _ = expbook.重规划([首, 拆行, 炸, 收], [首, 拆行, 炸, 好列, 收], "拆列", 数据, 3)
-权再 = {f["id"]: S._聚合权(f["id"]) for f in S.exp.frag(含码=False)}
-判(权后 == 权再, "BH5 重规划不动任何片段权",
+权再 = {f["id"]: S._记忆权(f["id"])["维"] for f in S.exp.frag(含码=False)}
+判(权后 == 权再, "BH5 重规划不动任何片段记忆权证词",
    {"变动": [k for k in 权后 if 权后[k] != 权再.get(k)]})
 
 # ---------- BH4b 端到端：排序选到坏片段，自动换掉并真跑成功 ----------

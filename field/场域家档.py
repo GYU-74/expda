@@ -63,7 +63,7 @@ def _字体(size):
 def _键型(key):
     if key in ("动作", "策略账", "工作事件", "归纳账", "引擎批", "澄清账", "外部记忆"):
         return "事件"
-    if key in ("权", "经验", "题和", "链账", "结晶", "快照", "学习", "哈希维数"):
+    if key in ("经验", "题和", "链账", "结晶", "快照", "学习", "哈希维数"):
         return "工程"
     if key in ("最近备忘", "最近策略", "复现", "版本", "断点", "进行中", "迁移游标", "候选登记"):
         return "决定"
@@ -77,7 +77,7 @@ def _规范(v):
 def _摘要(state):
     keys = list(state.keys())
     d = {
-        "键": len(keys), "权": len(state.get("权") or {}),
+        "键": len(keys), "记忆源": len(state.get("经验") or {}),
         "经验": len(state.get("经验") or {}), "动作": len(state.get("动作") or []),
         "策略账": len(state.get("策略账") or []),
         "工作事件": len(state.get("工作事件") or []),
@@ -97,13 +97,15 @@ def 画状态卡(state, 档号, sha, 时间串, 字节数=None):
         "档=%s   出版码=M%04d" % (档号, int(档号.split(":")[-2])),
         "源=场域编程/场状态.json   sha256=%s…   %d B" % (sha[:16], 原字节),
         "时=%s" % 时间串,
-        "键=%d  权=%d  经验=%d  动作=%d  策略账=%d  工作事件=%d"
-        % (摘["键"], 摘["权"], 摘["经验"], 摘["动作"], 摘["策略账"], 摘["工作事件"]),
+        "键=%d  记忆源=%d  经验=%d  动作=%d  策略账=%d  工作事件=%d"
+        % (摘["键"], 摘["记忆源"], 摘["经验"], 摘["动作"], 摘["策略账"], 摘["工作事件"]),
         "α=%s  衰减游标=%s  哈希维数=%s" % (摘["α"], 摘["衰减游标"], 摘["哈希维数"]),
         "V=FULL_RECONCILED   P=LOCAL_ORIGINAL",
     ]
-    权 = state.get("权") or {}
-    权行 = sorted(权.items(), key=lambda kv: (-float(kv[1] if isinstance(kv[1], (int, float)) else 1.0), str(kv[0])))[:10]
+    权 = state.get("经验") or {}
+    权行 = sorted(权.items(), key=lambda kv: (
+        -(int((kv[1] or {}).get("成功", 0)) + int((kv[1] or {}).get("失败", 0))),
+        str(kv[0])))[:10]
     指纹行 = list(((state.get("复现") or {}).get("代码") or {}).items())[:8]
 
     W, pad, 行高 = 像宽, 36, 34
@@ -126,18 +128,15 @@ def 画状态卡(state, 档号, sha, 时间串, 字节数=None):
     if 权行:
         dr.line([pad, y, W - pad, y], fill="#c8d3da")
         y += 10
-        dr.text((pad, y), "—— 片段权（前 %d）——" % len(权行), font=f文, fill="#0a5a45")
+        dr.text((pad, y), "—— 记忆权过程源（经验维 成/败，不存标量结果）——",
+                font=f文, fill="#0a5a45")
         y += 30
         for k, v in 权行:
-            try:
-                fv = float(v)
-            except (TypeError, ValueError):
-                fv = 1.0
-            条宽 = int(220 * max(0.0, min(1.0, fv / 4.0)))
-            dr.rectangle([pad, y + 3, pad + 220, y + 17], fill="#e3e9ed")
-            dr.rectangle([pad, y + 3, pad + max(2, 条宽), y + 17], fill="#2f8f6f")
-            dr.text((pad + 236, y), "%s" % str(k)[:28], font=f小, fill="#222222")
-            dr.text((pad + 236 + 250, y), "%.3f" % fv, font=f小, fill="#444444")
+            成 = int((v or {}).get("成功", 0))
+            败 = int((v or {}).get("失败", 0))
+            dr.text((pad, y), "%s" % str(k)[:28], font=f小, fill="#222222")
+            dr.text((pad + 236, y), "成 %d / 败 %d（证据边另存，用时现展开）" % (成, 败),
+                    font=f小, fill="#444444")
             y += 26
     y += 14
     if 指纹行:

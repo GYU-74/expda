@@ -38,7 +38,7 @@ S, _ = 新会话()
 r = S.执行("统计表格行列并输出 JSON", 表格断言, 输入="三行两列.csv")
 g = r.get("策略组") or {}
 问, 切 = g.get("问") or {}, g.get("切") or {}
-判(切.get("话术") and "方案已通" in 切["话术"] and "我这就做" in 切["话术"]
+判(切.get("话术") and "类型链能接" in 切["话术"] and "我这就试" in 切["话术"]
    and "行不行" not in 切["话术"] and 切.get("动作") == "执行",
    "AW4 通时是执行式话术", {"话术": 切.get("话术"), "动作": 切.get("动作")})
 
@@ -85,10 +85,10 @@ _, why = expbook._chain(p, "开头 转接 步骤", "str", "no_such_end", None, {
    {"段数": len(前缀), "断点": 断点, "首段": 前缀[0]["name"] if 前缀 else None})
 
 # 确认不动权
-权前 = {f["id"]: S._聚合权(f["id"]) for f in S.exp.frag(含码=False)}
+权前 = {f["id"]: S._记忆权(f["id"])["维"] for f in S.exp.frag(含码=False)}
 S.执行("统计表格行列并输出 JSON", 表格断言, 输入="三行两列.csv", 目标="zzz")
-权后 = {f["id"]: S._聚合权(f["id"]) for f in S.exp.frag(含码=False)}
-判(权前 == 权后, "AW5b 确认不动任何片段权",
+权后 = {f["id"]: S._记忆权(f["id"])["维"] for f in S.exp.frag(含码=False)}
+判(权前 == 权后, "AW5b 确认不动任何片段记忆权证词",
    {"变动": [k for k in 权前 if 权前[k] != 权后.get(k)]})
 
 print("\n合计 通过 %d / 未过 %d" % (通过, 未过))

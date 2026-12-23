@@ -34,7 +34,7 @@ def 新会话():
 
 
 S, _ = 新会话()
-权0 = {f["id"]: S._聚合权(f["id"]) for f in S.exp.frag(含码=False)}
+权0 = {f["id"]: S._记忆权(f["id"])["维"] for f in S.exp.frag(含码=False)}
 边0 = expbook.证据_数()
 
 # AX1 打断生效
@@ -48,9 +48,9 @@ g1 = r1.get("策略组") or {}
     "原因": r1.get("原因", "")[:40]})
 
 # AX2 打断不动权
-权1 = {f["id"]: S._聚合权(f["id"]) for f in S.exp.frag(含码=False)}
+权1 = {f["id"]: S._记忆权(f["id"])["维"] for f in S.exp.frag(含码=False)}
 边1 = expbook.证据_数()
-判(权0 == 权1 and 边0 == 边1, "AX2 打断不动任何片段权、不写证据边",
+判(权0 == 权1 and 边0 == 边1, "AX2 打断不动任何记忆权证词、不写证据边",
    {"权变动": [k for k in 权0 if 权0[k] != 权1.get(k)], "边": [边0, 边1]})
 
 # AX3 断点留痕

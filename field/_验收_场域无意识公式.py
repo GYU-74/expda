@@ -46,7 +46,8 @@ b = 场域编程._向量(文本)
 S, csv, td = 新会话()
 前向量 = 场域编程._向量(文本)
 前frag = len(S.exp.frag(含码=False))
-前权 = S._聚合权(S.exp.frag(含码=False)[2]["id"])
+on = [f for f in S.exp.frag(含码=False) if f["name"] == "统计行列数"][0]
+前证 = S._记忆权(on["id"])["维"]
 前链 = len(S.state.get("工作事件") or [])
 r = S.执行("统计这张销售表有几行几列，输出 JSON",
            [r'regex:"rows"\s*:\s*6', r'regex:"cols"\s*:\s*3'], 输入=csv)
@@ -59,27 +60,26 @@ r = S.执行("统计这张销售表有几行几列，输出 JSON",
 c = S.exp.db()
 边n = c.execute("SELECT COUNT(*) FROM edge").fetchone()[0]
 c.close()
-state_raw = open(S.state_path, encoding="utf-8").read()
-无向量 = "0." not in state_raw or all(len(x) < 250 for x in
-                                     json.loads(state_raw).values() if isinstance(x, list))
 判(后frag >= 前frag and "向量" not in json.dumps(
     {k: type(v).__name__ for k, v in S.state.items()}, ensure_ascii=False),
    "BK3 执行后片段数只增不减、矩阵未写回库", {"前frag": 前frag, "后frag": 后frag, "edge": 边n})
 
-on = [f for f in S.exp.frag(含码=False) if f["name"] == "统计行列数"][0]
-后权 = S._聚合权(on["id"])
-链n = len(S.state.get("判定链") or [])
-判(后权 > 前权 and r.get("状态") == "已验证",
-   "BK5 事件改写的是图：片段权上升、判定链增长",
-   {"权前": 前权, "权后": 后权, "状态": r.get("状态")})
+后证 = S._记忆权(on["id"], "代码/表格")["维"]
+链n = len(S.state.get("工作事件") or [])
+判(后证["证据"] == 1 and 前证["证据"] == 0 and 链n > 前链
+   and r.get("状态") == "已验证",
+   "BK5 事件改写的是图：记忆权证据维 0→支持、工作事件增长",
+   {"证前": 前证, "证后": 后证, "工作前": 前链, "工作后": 链n, "状态": r.get("状态")})
 
-# ---------- BK4 权重真的参与排序（否则“冻结”无意义） ----------
-池 = [{"id": "x1", "name": "甲", "need": "统计 行列", "_weight": 0.2},
-       {"id": "x2", "name": "乙", "need": "统计 行列", "_weight": 2.8}]
+# ---------- BK4 多维权真的参与门/排序（否则“冻结”无意义） ----------
+池 = [{"id": "x1", "name": "甲", "need": "统计 行列",
+        "_work": {"词面": 0.0, "外部": 0.0, "激发": 0}},
+       {"id": "x2", "name": "乙", "need": "统计 行列",
+        "_work": {"词面": 1.0, "外部": 0.0, "激发": 1}}]
 s1 = S.exp._frag_score("统计行列", 池[0])
 s2 = S.exp._frag_score("统计行列", 池[1])
-判(s2 > s1, "BK4 同 need 下高权片段得分更高（权参与排序）",
-   {"低权分": round(s1, 4), "高权分": round(s2, 4)})
+判(s2 > s1 and s1 == 0.0, "BK4 多维权门：未激发片段被挡、激发片段准入",
+   {"未激发分": round(s1, 4), "激发分": round(s2, 4)})
 
 # ---------- BK6 余弦矩阵是中间量，不落库 ----------
 state = json.loads(open(S.state_path, encoding="utf-8").read())

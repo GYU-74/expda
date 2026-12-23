@@ -43,23 +43,24 @@ def main():
           all(取[i] == 全[i] for i in 取) and len(取) == 2,
           {"取回": len(取), "空ids": E.frag_码([])})
 
-    # AP3：低权只给框架
-    层 = s._分层片段(阈值=1.5)
-    低 = [f for f in 层 if f["片段权"] < 1.5]
-    check("AP3", "低权片段只给框架（code 空、渲染层 False）",
-          all(f["code"] == "" and f["渲染层"] is False for f in 低),
-          {"低权数": len(低), "总": len(层),
-           "权分布": sorted({f["片段权"] for f in 层})})
+    # AP3：无支持证词的片段只给框架
+    层 = s._分层片段(阈值=1)
+    低 = [f for f in 层 if f["记忆态"] in ("沉默", "冲突")]
+    check("AP3", "无支持证词片段只给框架（code 空、渲染层 False）",
+          bool(低) and all(f["code"] == "" and f["渲染层"] is False
+                           and all(k not in f for k in ("片段权",)) for f in 低),
+          {"低证词数": len(低), "总": len(层),
+           "证态分布": sorted({f["记忆态"] for f in 层})})
 
-    # AP4：把某片段权推到 ≥1.5 → 给渲染层
-    目标 = 架[0]["id"]
+    # AP4：给某沉默片段一条 FILED 正边 → 证据维支持 → 给渲染层
+    目标 = 低[0]["id"]
     E.证据_add("片段:%s" % 目标, "情境:代码/表格", 30.0, "知识", "记忆", "迁移:题和+",
               证据态="FILED")
-    层2 = s._分层片段(阈值=1.5)
+    层2 = s._分层片段(阈值=1)
     高 = [f for f in 层2 if f["id"] == 目标][0]
-    check("AP4", "权重 ≥1.5 后给渲染层（code = frag_码，渲染层 True）",
-          高["片段权"] >= 1.5 and 高["渲染层"] is True and 高["code"] == 全[目标],
-          {"权": 高["片段权"], "渲染层": 高["渲染层"], "code长": len(高["code"])})
+    check("AP4", "证据维转支持后给渲染层（code = frag_码，渲染层 True）",
+          高["记忆权"]["证据"] == 1 and 高["渲染层"] is True and 高["code"] == 全[目标],
+          {"证": 高["记忆权"], "渲染层": 高["渲染层"], "code长": len(高["code"])})
 
     # AP5：框架层足够组链（与全量 pool 结果一致）
     链架, _ = E._chain(E.frag(含码=False), 需求, "str", "str", 4)

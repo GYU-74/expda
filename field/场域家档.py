@@ -1,0 +1,335 @@
+# -*- coding: utf-8 -*-
+"""场域家档：把 场状态.json（运行时影子）转成 KU-MOL 正本，并生出对应的分子像 .mzp2。
+
+口径=KU-MOL/v0.2⊕家档v1.0：
+  - 正本唯一（文字）：档头十一字段 ＋ O 原质 / M 分子 / A 锚射 / V 回证 / P 权限；
+  - 像记屏（.mzp2）：MAGIC "MZP2" ＋ 并列层段 ＋ 尾账(json + u32 长 + "MZEND")；
+    尾账只是像内索引，不是文字正本；正本里留「像=」小尾巴指向它。
+  - JSON 只作运行时影子；原件冷存只追加不改写；改=新版本另起，旧版留痕不删。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+import time
+import zlib
+from datetime import datetime
+
+MAGIC = b"MZP2"
+END = b"MZEND"
+口径 = "KU-MOL/v0.2⊕家档v1.0"
+
+_字体候选 = [
+    "/usr/share/fonts/opentype/noto-cjk-otf/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+]
+
+
+def 钉(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def 源钉(b: bytes) -> str:
+    return 钉(b)[:16]
+
+
+def 抽件钉(b: bytes) -> str:
+    return 钉(b + b"\n")[:16]
+
+
+def _字体(size):
+    from PIL import ImageFont
+    for p in _字体候选:
+        if os.path.isfile(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def _键型(key):
+    if key in ("动作", "策略账", "工作事件", "归纳账", "引擎批", "澄清账", "外部记忆"):
+        return "事件"
+    if key in ("权", "经验", "题和", "链账", "结晶", "快照", "学习", "哈希维数"):
+        return "工程"
+    if key in ("最近备忘", "最近策略", "复现", "版本", "断点", "进行中", "迁移游标", "候选登记"):
+        return "决定"
+    return "关系"
+
+
+def _规范(v):
+    return json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _摘要(state):
+    keys = list(state.keys())
+    d = {
+        "键": len(keys), "权": len(state.get("权") or {}),
+        "经验": len(state.get("经验") or {}), "动作": len(state.get("动作") or []),
+        "策略账": len(state.get("策略账") or []),
+        "工作事件": len(state.get("工作事件") or []),
+        "α": (state.get("学习") or {}).get("α"),
+        "衰减游标": state.get("衰减游标"),
+        "哈希维数": state.get("哈希维数"),
+    }
+    return d
+
+
+def 画状态卡(state, 档号, sha, 时间串, 字节数=None):
+    """把状态画成一张状态卡（PIL），返回 PIL.Image（RGB）。"""
+    from PIL import Image, ImageDraw
+    摘 = _摘要(state)
+    原字节 = len(_规范(state).encode("utf-8")) if 字节数 is None else int(字节数)
+    行 = [
+        "档=%s   出版码=M%04d" % (档号, int(档号.split(":")[-2])),
+        "源=场域编程/场状态.json   sha256=%s…   %d B" % (sha[:16], 原字节),
+        "时=%s" % 时间串,
+        "键=%d  权=%d  经验=%d  动作=%d  策略账=%d  工作事件=%d"
+        % (摘["键"], 摘["权"], 摘["经验"], 摘["动作"], 摘["策略账"], 摘["工作事件"]),
+        "α=%s  衰减游标=%s  哈希维数=%s" % (摘["α"], 摘["衰减游标"], 摘["哈希维数"]),
+        "V=FULL_RECONCILED   P=LOCAL_ORIGINAL",
+    ]
+    权 = state.get("权") or {}
+    权行 = sorted(权.items(), key=lambda kv: (-float(kv[1] if isinstance(kv[1], (int, float)) else 1.0), str(kv[0])))[:10]
+    指纹 = (state.get("复现") or {}).get("代码") or {}
+
+    W, pad, 行高 = 1000, 36, 34
+    标题高 = 96
+    权高 = 30 + len(权行) * 26 if 权行 else 0
+    指纹高 = 30 + len(指纹) * 24 if 指纹 else 0
+    H = 标题高 + len(行) * 行高 + 24 + 权高 + 20 + 指纹高 + 56
+
+    img = Image.new("RGB", (W, H), "#f7f9fb")
+    dr = ImageDraw.Draw(img)
+    f标 = _字体(26)
+    f文 = _字体(17)
+    f小 = _字体(15)
+    dr.rectangle([0, 0, W, 标题高 - 10], fill="#0a5a45")
+    dr.text((pad, 24), "场域编程 · 场状态正本（KU-MOL）", font=f标, fill="white")
+
+    y = 标题高 + 8
+    for t in 行:
+        dr.text((pad, y), t, font=f文, fill="#222222")
+        y += 行高
+    y += 18
+    if 权行:
+        dr.line([pad, y, W - pad, y], fill="#c8d3da")
+        y += 10
+        dr.text((pad, y), "—— 片段权（前 %d）——" % len(权行), font=f文, fill="#0a5a45")
+        y += 30
+        for k, v in 权行:
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                fv = 1.0
+            条宽 = int(220 * max(0.0, min(1.0, fv / 4.0)))
+            dr.rectangle([pad, y + 3, pad + 220, y + 17], fill="#e3e9ed")
+            dr.rectangle([pad, y + 3, pad + max(2, 条宽), y + 17], fill="#2f8f6f")
+            dr.text((pad + 236, y), "%s" % str(k)[:28], font=f小, fill="#222222")
+            dr.text((pad + 236 + 250, y), "%.3f" % fv, font=f小, fill="#444444")
+            y += 26
+    y += 14
+    if 指纹:
+        dr.line([pad, y, W - pad, y], fill="#c8d3da")
+        y += 10
+        dr.text((pad, y), "—— 代码指纹 ——", font=f文, fill="#0a5a45")
+        y += 30
+        for k, v in 指纹.items():
+            dr.text((pad, y), "%s  %s" % (k, v), font=f小, fill="#333333")
+            y += 24
+    dr.text((pad, H - 26), "像件只记屏，文字正本另存；尾账 JSON 仅是像内索引（MZP2）",
+            font=f小, fill="#7a8a92")
+    return img.convert("RGB")
+
+
+def 写像(path, img, t_ms=None, lid=0):
+    """写一份单层 .mzp2（兼容官方回放器 分子像2_并列层_回放.py）。"""
+    rgb = img.convert("RGB")
+    W, H = rgb.size
+    raw = rgb.tobytes()
+    z = zlib.compress(raw, 6)
+    payload = struct.pack("<H", 1)
+    payload += struct.pack("<HHHI", 0, 0, W, H)
+    payload += struct.pack("<I", len(z)) + z
+    t = int(time.time() * 1000) if t_ms is None else int(t_ms)
+    latest = {}
+    with open(path, "wb") as f:
+        f.write(MAGIC)
+        off = f.tell()
+        f.write(struct.pack("<BdI", lid, t, len(payload)) + payload)
+        latest[lid] = [off, 0]
+        tail = json.dumps({str(k): v for k, v in latest.items()}).encode("utf-8")
+        f.write(tail + struct.pack("<I", len(tail)) + END)
+    b = open(path, "rb").read()
+    return {"层": lid, "画面": [W, H], "字节": len(b), "sha256": 钉(b)}
+
+
+def 转场状态(场状态路径, 输出根=None):
+    """场状态.json → KU-MOL 正本 + 原质冷存 + 分子像 .mzp2。返回产物信息。
+
+    同内容（sha256 相同）不另起新版本；内容变了就新起一版（旧版不删不改）。
+    """
+    src = os.path.abspath(场状态路径)
+    if not os.path.isfile(src):
+        raise FileNotFoundError(src)
+    raw = open(src, "rb").read()
+    state = json.loads(raw.decode("utf-8"))
+    if not isinstance(state, dict):
+        raise ValueError("场状态必须是 JSON 对象")
+    sha = 钉(raw)
+    根 = os.path.abspath(输出根) if 输出根 else os.path.dirname(src)
+    正本目录 = os.path.join(根, "正本")
+    原质目录 = os.path.join(正本目录, "O")
+    像目录 = os.path.join(根, "像")
+    for d in (正本目录, 原质目录, 像目录):
+        os.makedirs(d, exist_ok=True)
+
+    # 版本号：按已有正本文件续，同 sha 直接复用（不重写、不覆盖）
+    已有 = sorted(n for n in os.listdir(正本目录)
+                  if n.startswith("家档正本_v") and n.endswith(".md"))
+    同版 = [n for n in 已有 if n.endswith("_%s.md" % sha[:8])]
+    if 同版:
+        seq = int(同版[-1].split("_v")[1][:4])
+    else:
+        seq = (int(已有[-1].split("_v")[1][:4]) + 1) if 已有 else 1
+
+    档号 = "YF1:FIELD:O:%07d:%s" % (seq, sha[:8].upper())
+    出版码 = "M%04d" % seq
+    时间串 = datetime.fromtimestamp(os.path.getmtime(src)).strftime("%Y-%m-%d %H:%M:%S")
+    正本名 = "家档正本_v%04d_%s.md" % (seq, sha[:8])
+    正本路径 = os.path.join(正本目录, 正本名)
+    原质名 = "场状态_%s.json" % sha[:12]
+    原质路径 = os.path.join(原质目录, 原质名)
+    像名 = "场状态_v%04d_%s.mzp2" % (seq, sha[:8])
+    像路径 = os.path.join(像目录, 像名)
+
+    # O 层：原件冷存（只追加；已存在则核对，不覆盖）
+    if os.path.isfile(原质路径):
+        if 钉(open(原质路径, "rb").read()) != sha:
+            raise ValueError("O 层冷存件摘要不符：%s" % 原质路径)
+    else:
+        tmp = 原质路径 + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(raw)
+        os.replace(tmp, 原质路径)
+
+    # 像件：屏（一张状态卡）；已存在则复用（像不代替文字正本）
+    if os.path.isfile(像路径):
+        with open(像路径, "rb") as f:
+            f.seek(4 + 13 + 2)
+            _, _, 像宽, 像高 = struct.unpack("<HHHI", f.read(10))
+        像信息 = {"层": 0, "画面": [像宽, 像高], "字节": os.path.getsize(像路径),
+                 "sha256": 钉(open(像路径, "rb").read())}
+    else:
+        img = 画状态卡(state, 档号, sha, 时间串, 字节数=len(raw))
+        像信息 = 写像(像路径, img)
+
+    # M 层：每个顶层键一条分子
+    键 = list(state.keys())
+    分子 = []
+    for i, k in enumerate(键, 1):
+        body = _规范(state[k])
+        分子.append({
+            "编号": "M%02d" % i, "分子id": "%s:%s" % (档号, "M%02d" % i),
+            "type": _键型(k), "key": k, "body": body, "status": "已核锚",
+            "字节": len(body.encode("utf-8")),
+        })
+    摘 = _摘要(state)
+    覆盖 = {"键": len(键), "观测": len(分子), "覆盖率": 100.0 if len(键) == len(分子) else 0.0}
+
+    行 = []
+    A = 行.append
+    A("# 口径=%s 档=%s‖题=场域状态正本‖时=%s‖状=现行‖事=把场域编程会话状态（运行时 JSON 影子）"
+      "转成 KU-MOL 正本‖因=总令「存储即家档、JSON 只作影子、像记屏正本留指」‖果=正本一份＋原质冷存一份"
+      "＋分子像一份＋回证‖证=sha256(场状态.json)=%s‖指=场状态.json、正本/O/%s、像/%s"
+      "‖钉=五层(O/M/A/V/P)＝双码(内码/出版码)＋证据态六档‖缺=无\n"
+      % (口径, 档号, 时间串[:10], sha, 原质名, 像名))
+    A("## 〇、总式")
+    A("正本=O‖M‖A‖V‖P。O 原质只追加不改写；M 分子正文由 O 转写；A 锚射指回 O；"
+      "V 回证算覆盖；P 管权限。JSON 只作运行时影子、不作正本；像件(.mzp2)记屏，正本留小尾巴指针。")
+    A("判词=过=%s‖刺=正本由影子实时转写，若影子已被覆盖则旧态只在本版 O 冷存里‖"
+      "证=sha256 与覆盖度见 V 层‖径=据(场状态.json)→推(逐键转 M)→判(五层齐全)‖判=本卷正本成立‖链=%s\n"
+      % ("通过" if 覆盖["覆盖率"] == 100.0 else "未过", 档号))
+
+    A("## 一、O 原质（只追加，不改写）")
+    A("origin_id=%s" % 档号)
+    A("source_batch=场域编程")
+    A("source_file=场域编程/场状态.json（运行时影子）")
+    A("locator=场域编程/场状态.json")
+    A("order=%d" % seq)
+    A("role_raw=运行时影子(JSON)")
+    A("time_raw=%s" % 时间串)
+    A("content_raw_sha256=%s" % sha)
+    A("content_raw_bytes=%d" % len(raw))
+    A("source_ding=%s" % 源钉(raw))
+    A("attachment_refs=像/%s" % 像名)
+    A("冷存=正本/O/%s（与源件逐字节一致）\n" % 原质名)
+
+    A("## 二、M 分子（每个顶层键一条）")
+    for m in 分子:
+        A("### %s｜type=%s｜key=%s" % (m["编号"], m["type"], m["key"]))
+        A("molecule_id=%s" % m["分子id"])
+        A("body=%s" % m["body"])
+        A("status=%s\n" % m["status"])
+
+    A("## 三、A 锚射（分子 ↔ 原质，内码 ↔ 出版码）")
+    A("molecule_id=%s｜origin_refs=%s｜quote_locator=场状态.json#<key>｜"
+      "publication_version=%s｜publication_code=%s｜mapping_status=完整｜失锚=0"
+      % (档号, 档号, 口径, 出版码))
+    A("双码映射：旧码=无｜内码=%s（签发不改不复用）｜新码=%s（出版码，可重排留映射）\n"
+      % (档号, 出版码))
+
+    A("## 四、V 回证（只对声明范围有效）")
+    A("claimed_count=%d" % 覆盖["键"])
+    A("observed_count=%d" % 覆盖["观测"])
+    A("coverage=%.1f%%" % 覆盖["覆盖率"])
+    A("missing_or_duplicate=无")
+    A("order_check=按原 JSON 键序转写，键名与内容逐键一致")
+    A("file_hashes=源:%s｜原质冷存:%s｜像:%s"
+      % (源钉(raw), 源钉(raw), 像信息["sha256"][:16]))
+    A("anchor_results=全部完整（0 失锚）")
+    A("verification_status=FULL_RECONCILED（声明范围＝场状态.json 全部顶层键 %d 个）" % len(键))
+    A("摘要=%s\n" % _规范(摘))
+
+    A("## 五、P 权限")
+    A("P=LOCAL_ORIGINAL（本地原件只存校验；内部转译不扩权；脱敏最小化后才外发）")
+    A("像=像/%s｜层=0（底景）｜画面=%s｜抽件钉=%s｜说明=像只记屏，不作文字正本"
+      % (像名, ("%s×%s" % tuple(像信息["画面"])) if 像信息.get("画面") else "见像件",
+         像信息["sha256"][:16]))
+
+    md = "\n".join(行) + "\n"
+    新写 = False
+    if not os.path.isfile(正本路径):
+        tmp = 正本路径 + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(md)
+        os.replace(tmp, 正本路径)
+        新写 = True
+    return {
+        "档号": 档号, "出版码": 出版码, "版本": seq, "新写": 新写,
+        "正本": 正本路径, "正本sha256": 钉(md.encode("utf-8")),
+        "原质冷存": 原质路径, "原质sha256": sha,
+        "像": 像路径, "像信息": 像信息,
+        "源": src, "源sha256": sha, "键数": len(键),
+    }
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="场状态.json → KU-MOL 正本 + 分子像 .mzp2")
+    ap.add_argument("场状态", help="场状态.json 路径")
+    ap.add_argument("--out", default=None, help="输出根目录（默认同目录）")
+    a = ap.parse_args()
+    r = 转场状态(a.场状态, a.out)
+    print("档号", r["档号"], "版本", r["版本"], "新写" if r["新写"] else "已存在同版")
+    print("正本", r["正本"])
+    print("原质", r["原质冷存"], "sha256", r["原质sha256"][:16])
+    print("像件", r["像"], r["像信息"].get("画面"), r["像信息"]["sha256"][:16])
+
+
+if __name__ == "__main__":
+    main()

@@ -175,6 +175,12 @@ class 场域编程会话:
         self._save_state()
         return n
 
+    def 导出家档(self):
+        """把场状态.json 转成 KU-MOL 正本并生对应 .mzp2 像件（判据 BT），返回产物信息。"""
+        import 场域家档
+        self._save_state()
+        return 场域家档.转场状态(self.state_path, self.root)
+
     def _迁移证据(self):
         """把题和/工作事件/联想/共现增量同步到统一证据边，返回本次写入条数。
 

@@ -1322,6 +1322,18 @@ class 场域编程会话:
         # 判据 BJ1：落定才闭帧；待问/已打断留着，让下一次恢复看得见没做完的事
         if status in ("已验证", "失败", "未验证", "已拒绝"):
             self.state["进行中"] = None
+        self._save_state()
+        # 判据 BT：每轮落定后把场状态转成 KU-MOL 正本 + .mzp2 像件（只追加，版本自增）
+        家档 = None
+        if self.state.get("家档导出", True):
+            try:
+                import 场域家档
+                r = 场域家档.转场状态(self.state_path, self.root)
+                家档 = {"档号": r["档号"], "版本": r["版本"], "新写": r["新写"],
+                        "正本": os.path.relpath(r["正本"], self.data_dir),
+                        "像": os.path.relpath(r["像"], self.data_dir)}
+            except Exception as exc:
+                家档 = {"错误": str(exc)}
         verified = status == "已验证"
         saved = str(raw.get("path") or "") if verified else ""
         if saved:
@@ -1343,7 +1355,8 @@ class 场域编程会话:
                 "权": {f["id"]: self.state["权"].get(f["id"], 1.0)
                        for f in raw.get("fragments", [])},
                 "睡窗": self.yishi.状态(), "工作事件数": len(self.state["工作事件"]),
-                "最近归纳": self.state["归纳账"][-1] if self.state["归纳账"] else None}
+                "最近归纳": self.state["归纳账"][-1] if self.state["归纳账"] else None,
+                "家档": 家档}
 
     def 状态(self):
         with self._lock:

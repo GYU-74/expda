@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """判据 BT：场状态.json → KU-MOL 正本（五层：O/M/A/V/P）＋ 分子像 .mzp2。"""
+import glob
 import hashlib
 import json
 import os
@@ -39,6 +40,11 @@ with open(p, "w", encoding="utf-8") as f:
 S = 场域编程.场域编程会话(td)
 r = S.执行("统计这张销售表有几行几列，输出 JSON", [r'regex:"rows"\s*:\s*6', r'regex:"cols"\s*:\s*3'], 输入=p)
 st_path = S.state_path
+自动md = glob.glob(os.path.join(S.root, "正本", "家档正本_v*.md"))
+自动mz = glob.glob(os.path.join(S.root, "像", "*.mzp2"))
+判(bool(r.get("家档")) and len(自动md) == 1 and len(自动mz) == 1,
+   "BT12 执行后自动落正本与像件（不必手动导出）",
+   "%s %s" % (len(自动md), len(自动mz)))
 
 # ---------- BT1 导出 ----------
 out = S.导出家档()

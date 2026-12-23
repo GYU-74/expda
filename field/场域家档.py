@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import struct
 import time
 import zlib
@@ -95,13 +96,12 @@ def 画状态卡(state, 档号, sha, 时间串, 字节数=None):
     ]
     权 = state.get("权") or {}
     权行 = sorted(权.items(), key=lambda kv: (-float(kv[1] if isinstance(kv[1], (int, float)) else 1.0), str(kv[0])))[:10]
-    指纹 = (state.get("复现") or {}).get("代码") or {}
+    指纹行 = list(((state.get("复现") or {}).get("代码") or {}).items())[:8]
 
     W, pad, 行高 = 1000, 36, 34
     标题高 = 96
-    权高 = 30 + len(权行) * 26 if 权行 else 0
-    指纹高 = 30 + len(指纹) * 24 if 指纹 else 0
-    H = 标题高 + len(行) * 行高 + 24 + 权高 + 20 + 指纹高 + 56
+    # 固定画布：同一份 .mzp2 的各帧必须同尺寸（官方回放器按底景层尺寸合成）
+    H = 940
 
     img = Image.new("RGB", (W, H), "#f7f9fb")
     dr = ImageDraw.Draw(img)
@@ -133,12 +133,12 @@ def 画状态卡(state, 档号, sha, 时间串, 字节数=None):
             dr.text((pad + 236 + 250, y), "%.3f" % fv, font=f小, fill="#444444")
             y += 26
     y += 14
-    if 指纹:
+    if 指纹行:
         dr.line([pad, y, W - pad, y], fill="#c8d3da")
         y += 10
         dr.text((pad, y), "—— 代码指纹 ——", font=f文, fill="#0a5a45")
         y += 30
-        for k, v in 指纹.items():
+        for k, v in 指纹行:
             dr.text((pad, y), "%s  %s" % (k, v), font=f小, fill="#333333")
             y += 24
     dr.text((pad, H - 26), "像件只记屏，文字正本另存；尾账 JSON 仅是像内索引（MZP2）",
@@ -166,6 +166,127 @@ def 写像(path, img, t_ms=None, lid=0):
         f.write(tail + struct.pack("<I", len(tail)) + END)
     b = open(path, "rb").read()
     return {"层": lid, "画面": [W, H], "字节": len(b), "sha256": 钉(b)}
+
+
+def _读尾账(path):
+    """返回 (latest 层账, 尾账起始偏移, 文件大小)。只读尾账，不碰段体。"""
+    with open(path, "rb") as f:
+        if f.read(4) != MAGIC:
+            raise ValueError("不是 .mzp2：%s" % path)
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(-(4 + len(END)), 2)
+        tlen = struct.unpack("<I", f.read(4))[0]
+        if f.read(len(END)) != END:
+            raise ValueError("尾账封口缺失：%s" % path)
+        tail_start = size - (4 + len(END) + tlen)
+        f.seek(tail_start)
+        latest = {int(k): v for k, v in json.loads(f.read(tlen).decode("utf-8")).items()}
+    return latest, tail_start, size
+
+
+def _读段(path, off):
+    with open(path, "rb") as f:
+        f.seek(off)
+        head = f.read(13)
+        if len(head) < 13:
+            raise ValueError("段头残缺：%s@%d" % (path, off))
+        lid, t, plen = struct.unpack("<BdI", head)
+        raw = f.read(plen)
+        if len(raw) != plen:
+            raise ValueError("段体残缺：%s@%d" % (path, off))
+    return lid, t, raw
+
+
+def _段画面(raw):
+    if len(raw) < 2:
+        raise ValueError("段载荷过短")
+    nrect = struct.unpack("<H", raw[:2])[0]
+    if nrect < 1 or len(raw) < 2 + 10:
+        raise ValueError("段载荷无画面块")
+    _, _, w, h = struct.unpack("<HHHI", raw[2:12])
+    return w, h
+
+
+def 叠像(path, img, t_ms=None):
+    """往同一份 .mzp2 追加一帧：首帧写底景(层0)，之后叠动面(层1)并递增帧号。
+
+    旧段原地保留不删不改，只重写尾账；返回该帧的层/帧/偏移/段钉/画面。
+    """
+    rgb = img.convert("RGB")
+    W, H = rgb.size
+    z = zlib.compress(rgb.tobytes(), 6)
+    payload = struct.pack("<H", 1) + struct.pack("<HHHI", 0, 0, W, H)
+    payload += struct.pack("<I", len(z)) + z
+    t = int(time.time() * 1000) if t_ms is None else int(t_ms)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    if not os.path.isfile(path):
+        off = 4
+        lid, seq = 0, 0
+        seg = struct.pack("<BdI", lid, t, len(payload)) + payload
+        latest = {0: [off, 0]}
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(MAGIC)
+            f.write(seg)
+            tail = json.dumps({str(k): v for k, v in latest.items()}).encode("utf-8")
+            f.write(tail + struct.pack("<I", len(tail)) + END)
+        os.replace(tmp, path)
+    else:
+        latest, tail_start, _ = _读尾账(path)
+        if 0 not in latest:
+            raise ValueError("像件缺底景层：%s" % path)
+        bw, bh = _段画面(_读段(path, latest[0][0])[2])
+        if (bw, bh) != (W, H):
+            raise ValueError("画面尺寸变了：旧 %s×%s 新 %s×%s" % (bw, bh, W, H))
+        lid = 1
+        seq = int(latest[1][1]) + 1 if 1 in latest else 1
+        off = tail_start
+        seg = struct.pack("<BdI", lid, t, len(payload)) + payload
+        latest[1] = [off, seq]
+        with open(path, "rb") as f:
+            f.seek(0)
+            prefix = f.read(tail_start)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(prefix)
+            f.write(seg)
+            tail = json.dumps({str(k): v for k, v in latest.items()}).encode("utf-8")
+            f.write(tail + struct.pack("<I", len(tail)) + END)
+        os.replace(tmp, path)
+    total = os.path.getsize(path)
+    return {"层": lid, "帧": seq, "画面": [W, H], "字节": total, "偏移": off,
+            "段钉": 钉(seg)[:16], "文件sha256": 钉(open(path, "rb").read())}
+
+
+def _像信息自正本(md, 像目录):
+    """从已写正本的 P 层指针取回像信息并回证段钉（不重写像件）。"""
+    m = re.search(r"像=像/([^｜\n]+)｜层=(\d+)（([^）]*)）｜帧=(\d+)｜画面=(\d+)×(\d+)｜段钉=([0-9a-f]{16})｜偏移=(\d+)", md)
+    if m:
+        name, lid, _, frame, w, h, ding, off = m.groups()
+        p = os.path.join(像目录, name)
+        if not os.path.isfile(p):
+            raise ValueError("像件缺失：%s" % p)
+        with open(p, "rb") as f:
+            f.seek(int(off))
+            head = f.read(13)
+            plen = struct.unpack("<BdI", head)[2]
+            seg = head + f.read(plen)
+        if 钉(seg)[:16] != ding:
+            raise ValueError("像段钉不符：%s#%s" % (p, off))
+        return {"层": int(lid), "帧": int(frame), "画面": [int(w), int(h)],
+                "字节": os.path.getsize(p), "偏移": int(off), "段钉": ding,
+                "文件sha256": 钉(open(p, "rb").read())}
+    # 兼容旧版：每版一份 .mzp2，指针只有「抽件钉」
+    m2 = re.search(r"像=像/([^｜\n]+)｜层=(\d+)（[^）]*）｜画面=(\d+)×(\d+)｜抽件钉=([0-9a-f]{16})", md)
+    if m2:
+        name, lid, w, h, ding = m2.groups()
+        p = os.path.join(像目录, name)
+        return {"层": int(lid), "帧": 0, "画面": [int(w), int(h)],
+                "字节": os.path.getsize(p) if os.path.isfile(p) else None,
+                "偏移": None, "段钉": ding,
+                "文件sha256": 钉(open(p, "rb").read()) if os.path.isfile(p) else None}
+    raise ValueError("正本缺少像指针")
 
 
 def 转场状态(场状态路径, 输出根=None):
@@ -204,8 +325,22 @@ def 转场状态(场状态路径, 输出根=None):
     正本路径 = os.path.join(正本目录, 正本名)
     原质名 = "场状态_%s.json" % sha[:12]
     原质路径 = os.path.join(原质目录, 原质名)
-    像名 = "场状态_v%04d_%s.mzp2" % (seq, sha[:8])
+    像名 = "场状态.mzp2"
     像路径 = os.path.join(像目录, 像名)
+
+    # 同版已写过正本：直接回证，不重写正本、不追加像层
+    if 同版 and os.path.isfile(正本路径):
+        md旧 = open(正本路径, encoding="utf-8").read()
+        if os.path.isfile(原质路径) and 钉(open(原质路径, "rb").read()) != sha:
+            raise ValueError("O 层冷存件摘要不符：%s" % 原质路径)
+        像信息 = _像信息自正本(md旧, 像目录)
+        return {
+            "档号": 档号, "出版码": 出版码, "版本": seq, "新写": False,
+            "正本": 正本路径, "正本sha256": 钉(md旧.encode("utf-8")),
+            "原质冷存": 原质路径, "原质sha256": sha,
+            "像": 像路径, "像信息": 像信息,
+            "源": src, "源sha256": sha, "键数": len(state),
+        }
 
     # O 层：原件冷存（只追加；已存在则核对，不覆盖）
     if os.path.isfile(原质路径):
@@ -217,16 +352,9 @@ def 转场状态(场状态路径, 输出根=None):
             f.write(raw)
         os.replace(tmp, 原质路径)
 
-    # 像件：屏（一张状态卡）；已存在则复用（像不代替文字正本）
-    if os.path.isfile(像路径):
-        with open(像路径, "rb") as f:
-            f.seek(4 + 13 + 2)
-            _, _, 像宽, 像高 = struct.unpack("<HHHI", f.read(10))
-        像信息 = {"层": 0, "画面": [像宽, 像高], "字节": os.path.getsize(像路径),
-                 "sha256": 钉(open(像路径, "rb").read())}
-    else:
-        img = 画状态卡(state, 档号, sha, 时间串, 字节数=len(raw))
-        像信息 = 写像(像路径, img)
+    # 像件：同一份 .mzp2 叠层——首帧底景(层0)，之后每版追加动面(层1)并递增帧号
+    img = 画状态卡(state, 档号, sha, 时间串, 字节数=len(raw))
+    像信息 = 叠像(像路径, img)
 
     # M 层：每个顶层键一条分子
     键 = list(state.keys())
@@ -266,7 +394,7 @@ def 转场状态(场状态路径, 输出根=None):
     A("content_raw_sha256=%s" % sha)
     A("content_raw_bytes=%d" % len(raw))
     A("source_ding=%s" % 源钉(raw))
-    A("attachment_refs=像/%s" % 像名)
+    A("attachment_refs=像/%s#层%d帧%d" % (像名, 像信息["层"], 像信息["帧"]))
     A("冷存=正本/O/%s（与源件逐字节一致）\n" % 原质名)
 
     A("## 二、M 分子（每个顶层键一条）")
@@ -289,17 +417,18 @@ def 转场状态(场状态路径, 输出根=None):
     A("coverage=%.1f%%" % 覆盖["覆盖率"])
     A("missing_or_duplicate=无")
     A("order_check=按原 JSON 键序转写，键名与内容逐键一致")
-    A("file_hashes=源:%s｜原质冷存:%s｜像:%s"
-      % (源钉(raw), 源钉(raw), 像信息["sha256"][:16]))
+    A("file_hashes=源:%s｜原质冷存:%s｜像段:%s"
+      % (源钉(raw), 源钉(raw), 像信息["段钉"]))
     A("anchor_results=全部完整（0 失锚）")
     A("verification_status=FULL_RECONCILED（声明范围＝场状态.json 全部顶层键 %d 个）" % len(键))
     A("摘要=%s\n" % _规范(摘))
 
     A("## 五、P 权限")
     A("P=LOCAL_ORIGINAL（本地原件只存校验；内部转译不扩权；脱敏最小化后才外发）")
-    A("像=像/%s｜层=0（底景）｜画面=%s｜抽件钉=%s｜说明=像只记屏，不作文字正本"
-      % (像名, ("%s×%s" % tuple(像信息["画面"])) if 像信息.get("画面") else "见像件",
-         像信息["sha256"][:16]))
+    A("像=像/%s｜层=%d（%s）｜帧=%d｜画面=%s｜段钉=%s｜偏移=%s｜说明=像只记屏，不作文字正本"
+      % (像名, 像信息["层"], "底景" if 像信息["层"] == 0 else "动面", 像信息["帧"],
+         ("%s×%s" % tuple(像信息["画面"])) if 像信息.get("画面") else "见像件",
+         像信息["段钉"], 像信息.get("偏移") if 像信息.get("偏移") is not None else "旧版"))
 
     md = "\n".join(行) + "\n"
     新写 = False
@@ -328,7 +457,8 @@ def main():
     print("档号", r["档号"], "版本", r["版本"], "新写" if r["新写"] else "已存在同版")
     print("正本", r["正本"])
     print("原质", r["原质冷存"], "sha256", r["原质sha256"][:16])
-    print("像件", r["像"], r["像信息"].get("画面"), r["像信息"]["sha256"][:16])
+    print("像件", r["像"], "层%d帧%d" % (r["像信息"]["层"], r["像信息"]["帧"]),
+          r["像信息"].get("画面"), r["像信息"]["段钉"])
 
 
 if __name__ == "__main__":

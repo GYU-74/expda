@@ -5,6 +5,7 @@ import glob
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -101,20 +102,26 @@ os.makedirs(outdir, exist_ok=True)
 cp = subprocess.run([sys.executable, 回放, 像, "--outdir", outdir],
                     capture_output=True, text=True, timeout=120)
 png = os.path.join(outdir, "latest.png")
-像sha = hashlib.sha256(mz).hexdigest()[:16]
+info1 = out["像信息"]
+旧偏移 = info1["偏移"]
+_plen1 = struct.unpack("<BdI", mz[旧偏移:旧偏移 + 13])[2]
+旧段长 = 13 + _plen1
+旧段钉 = hashlib.sha256(mz[旧偏移:旧偏移 + 旧段长]).hexdigest()[:16]
 判(mz[:4] == b"MZP2" and mz[-5:] == b"MZEND" and cp.returncode == 0
    and os.path.isfile(png) and ("像=像/%s" % os.path.basename(像)) in md
-   and ("抽件钉=%s" % 像sha) in md,
-   "BT8 像件可被官方回放器读通并导出画面",
-   "回放=%s 画面=%s" % (cp.returncode, out["像信息"].get("画面")))
+   and ("段钉=%s" % 旧段钉) in md and 旧段钉 == info1["段钉"]
+   and info1["层"] == 0 and info1["帧"] == 0,
+   "BT8 首帧写底景(层0)可被官方回放器读通并导出画面",
+   "回放=%s 画面=%s 层%d帧%d" % (cp.returncode, info1.get("画面"), info1["层"], info1["帧"]))
 
 # ---------- BT9 幂等（同内容不重写） ----------
 正本sha = _sha(正本)
 像sha2 = _sha(像)
 out2 = S.导出家档()
 判(out2["新写"] is False and out2["正本"] == 正本 and _sha(正本) == 正本sha
-   and _sha(out2["像"]) == 像sha2 and out2["像信息"].get("画面") == out["像信息"].get("画面"),
-   "BT9 同内容重复导出不重写不另起版", "新写=%s" % out2["新写"])
+   and _sha(out2["像"]) == 像sha2 and out2["像信息"].get("帧") == 0
+   and out2["像信息"].get("画面") == out["像信息"].get("画面"),
+   "BT9 同内容重复导出不重写不叠帧", "新写=%s 帧=%s" % (out2["新写"], out2["像信息"].get("帧")))
 
 # ---------- BT11 转档不改源文件 ----------
 import shutil
@@ -125,7 +132,7 @@ shutil.copy2(st_path, 副本)
 判(_sha(副本) == 副前 and _sha(st_path) == st_before,
    "BT11 转场状态 不改源文件", 副前[:16])
 
-# ---------- BT10 内容变更 → 新版本，旧版不动 ----------
+# ---------- BT10 内容变更 → 新版本；像件同文件叠层不新建 ----------
 S.设置维数(512)
 out3 = S.导出家档()
 md3 = open(out3["正本"], encoding="utf-8").read()
@@ -134,6 +141,20 @@ md3 = open(out3["正本"], encoding="utf-8").read()
    and out3["出版码"] == "M0002" and "## 一、O 原质" in md3,
    "BT10 状态变了另起 v2 且旧正本不改",
    "v%d %s" % (out3["版本"], out3["档号"]))
+
+# ---------- BT13 同一份 .mzp2 按层叠：不新建文件，旧段原地保留 ----------
+像文件数 = len(glob.glob(os.path.join(S.root, "像", "*.mzp2")))
+mz2 = open(像, "rb").read()
+info2 = out3["像信息"]
+旧段在 = hashlib.sha256(mz2[旧偏移:旧偏移 + 旧段长]).hexdigest()[:16] == 旧段钉
+cp2 = subprocess.run([sys.executable, 回放, 像, "--outdir", outdir],
+                     capture_output=True, text=True, timeout=120)
+判(out3["像"] == 像 and 像文件数 == 1 and "段钉=%s" % info2["段钉"] in md3
+   and info2["层"] == 1 and info2["帧"] == 1 and 旧段在
+   and len(mz2) > len(mz) and cp2.returncode == 0 and "1: 1" in cp2.stdout,
+   "BT13 同一份 .mzp2 追加动面(层1帧1)，不新建像文件，旧段不删",
+   "像数=%d 帧=%s 账=%s" % (像文件数, info2["帧"],
+                            cp2.stdout.splitlines()[0] if cp2.stdout else cp2.stderr[:80]))
 
 print("合计 通过 %d / 未过 %d" % (通过, 未过))
 sys.exit(0 if 未过 == 0 else 1)

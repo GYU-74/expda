@@ -1138,6 +1138,20 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
     entries.sort(key=lambda f: -总(f))
     完链 = []
     目标 = 类型(goal)
+    # 判据 BU：结构距离——从各类型反向 BFS 到目标类型要走几步（只认类型边）。
+    # 同分排序时优先「离目标更近」的片段，不再靠库序/哈希撞运气。
+    前驱 = {}
+    for f in pool:
+        前驱.setdefault(类型(f["fout"]), set()).add(类型(f["fin"]))
+    距离 = {目标: 0}
+    队 = [目标]
+    _qi = 0
+    while _qi < len(队):
+        _t = 队[_qi]; _qi += 1
+        for _a in 前驱.get(_t, ()):
+            if _a not in 距离:
+                距离[_a] = 距离[_t] + 1
+                队.append(_a)
 
     def 净基(f):
         """二字以上词元的基分：单字噪声太大——「求和」能白捡查询里「空行和重复行」的「和」。
@@ -1155,12 +1169,23 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
         """权重调制对净基分的增减，与联想/扩散同属经验分 H。"""
         return 净基(f) * (max(0.0, float(f.get("_weight", 1.0))) - 1.0)
 
+    def 贡献(f):
+        """判据 BU：结构贡献分——只认换类型的段，自环片（同类型）记 0。
+
+        旧口径 L=Σ净基 把自环片当覆盖：每挂一片清洗/加项 +1，挂 44 片就赢。
+        类型环由 DFS 剪掉（不许绕回已走过的中间类型）；自环分记 0 后，
+        「该不该挂」交给断言快筛与回退：真需要的清洗由回退插入，不靠字面刷分。
+        """
+        if 类型(f["fin"]) == 类型(f["fout"]):
+            return 0.0
+        return 净基(f)
+
     def dfs(path, cur, used):
         计步[0] += 1
         if 计步[0] > 预算:   # 预算截断：已见过的最优完整链照样交付，没找到才报没走完
             return
         if 类型(cur) == 目标:
-            L = sum(净基(f) for f in path)          # 字面覆盖：这段链有多少内容与需求相关
+            L = sum(贡献(f) for f in path)          # 判据 BU：结构贡献分（不再按相关度累加）
             H = sum(总(f) - 基表[f["id"]] + 权差(f) for f in path)  # 经验分：联想 + 扩散 + 权重
             完链.append((list(path), L, H))
             return
@@ -1172,8 +1197,23 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
         # 结构缺口：该槽位只有唯一填充者时，不因字面零交集而判死（元片段必需）
         唯一 = len(cands) == 1
         cands = [f for f in cands if 唯一 or usable(f)]
-        cands.sort(key=lambda f: -总(f))
+        # 判据 BU：同分按「离目标类型的结构距离 → 名称/需求更短 → id」排序，
+        # 不再让库插入序决定谁先被选（旧：同分稳定排序保留库序）。
+        cands.sort(key=lambda f: (-总(f), 距离.get(类型(f["fout"]), 1 << 20),
+                                  len(f.get("name") or ""), len(f.get("need") or ""), f["id"]))
+        # 判据 BU：结构剪枝——中间类型不许绕回已走过的（挡住 A→B→A 刷分环），
+        # 自环（fin/fout 同类型，如清洗片）最多连挂 2 片（够叠清洗，挡 44 段长链）。
+        已走类型 = {类型(x["fin"]) for x in path} | {类型(x["fout"]) for x in path}
+        自环数 = sum(1 for x in path if 类型(x["fin"]) == 类型(x["fout"]))
         for f in cands:
+            if f["id"] in used:
+                continue
+            _fin, _fout = 类型(f["fin"]), 类型(f["fout"])
+            if _fin == _fout:
+                if 自环数 >= 2:
+                    continue
+            elif _fout != 目标 and _fout in 已走类型:
+                continue
             used.add(f["id"]); path.append(f)
             dfs(path, f["fout"], used)
             path.pop(); used.discard(f["id"])
@@ -1186,10 +1226,8 @@ def _chain(pool, need, start, goal, max_len=None, 联想池=None, 预算=None, �
         # 3) 学习分（联想/扩散）只仲裁「同长、近义」的候选链（X3/AA4/BA3 的同槽替代），
         #    不允许它给多绕的段加分——否则历史共现会把清洗任务也拉回「输出 JSON」老路。
         Lmax = max(L for _, L, _ in 完链)
-        最短 = min(len(p) for p, L, _ in 完链 if L == Lmax)
-        # L 是整数词元计数，不是连续基分：旧代码把基分的 ±3 带宽套到 L 上，结果真实任务里
-        # 「按地区」L=8 输给「按月份」L=5（历史共现反超语义更贴的链）。带宽收到 2，正好两侧：
-        # 差 3 必须不翻；差 2（求行最大值 3 / 求行平均值 1）仍允许联想翻转（X3）。
+        最短 = min(len(p) for p, L, _ in 完链 if abs(L - Lmax) < 1e-9)
+        # 判据 BU：L 现在是结构贡献分，尺度仍与旧字面分同阶；带宽保持 2（X3 口径不变）
         竞争 = [(p, L, H) for p, L, H in 完链 if len(p) == 最短 and L >= Lmax - 2]
         竞争.sort(key=lambda x: -(x[1] + x[2]))
         return 竞争[0][0], ""

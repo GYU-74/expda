@@ -769,6 +769,8 @@ class 场域编程会话:
                          "情境支持": 情境,
                          "成功": int(经验.get("成功", 0)), "失败": int(经验.get("失败", 0))})
         rows.sort(key=lambda r: (-r["参与度"], -r["相关度"], r["id"]))
+        # 判据 BU：回退需要全池参与度，不能只留 top-5（否则链上其余片段默认 0.0 排最前）
+        self._参与全表 = {r["id"]: r["参与度"] for r in rows}
         return rows[:5]
 
     def _外部支持度(self, 片段文本表, 外部候选):
@@ -981,24 +983,25 @@ class 场域编程会话:
         self._迁移证据()
         return self._响应(status, raw, memo)
 
-    def _槽位回退(self, 链, 参与, pool, need, 试跑, 上限=None):
-        """断言判失败后，回到最没底的那一段换同槽候选重跑（判据 BR）。
+    def _槽位回退(self, 链, 参与, pool, need, 试跑, 上限=None, 预筛=None):
+        """断言判失败后，回到最没底的那一段换同槽候选重跑（判据 BR + BU）。
 
         BH 的重规划只管「预跑真抛错」；这里管另一种失败：每段都跑得通，
         拼起来却过不了断言——典型是某个槽位选了个"能接上但意图不对"的片段。
-        换的顺序按参与度从低到高：最没底的那段最可能是选错了。
-        同槽 = fin/fout 都相同（换完上下游仍接得上），候选顺序沿用 `_frag_score`，
-        与 BH 用同一把尺，不另立一套。换到真通过就停；全试完仍不过，原样返回失败，
-        绝不把「换过一版」当成「已验证」。
+        BU 修正：①参与度用全池表，不再只有 top-5；②预算按段轮转分配，每段先试第一
+        候选再轮第二；③同槽同分按名称/需求更短优先；④有快筛时先用步级校验筛掉
+        过不了断言的候选，正式 compose 只对快筛通过的做（审计仍逐条记）。
+        同槽 = fin/fout 都相同（换完上下游仍接得上），换到真通过就停；全试完仍不过，
+        原样返回失败，绝不把「换过一版」当成「已验证」。
         """
-        出 = {"尝试": [], "链": None, "raw": None}
+        出 = {"尝试": [], "链": None, "raw": None, "预筛淘汰": 0}
         if not 链:
             return 出
         上限 = 槽位回退上限 if 上限 is None else max(0, int(上限))
         型 = lambda t: " ".join(str(t or "").split())
         占 = {f["id"] for f in 链}
         顺 = sorted(range(len(链)), key=lambda i: (参与.get(链[i]["id"], 0.0), i))
-        n = 0
+        槽候选 = {}
         for i in 顺:
             原 = 链[i]
             同槽 = [f for f in pool
@@ -1006,13 +1009,27 @@ class 场域编程会话:
                     and 型(f.get("fout")) == 型(原.get("fout"))
                     and f["id"] not in 占]
             同槽.sort(key=lambda f: (-self.exp._frag_score(need, {**f, "need": f.get("need") or ""}),
-                                    f["id"]))
-            for 候选 in 同槽:
+                                    len(f.get("name") or ""), len(f.get("need") or ""), f["id"]))
+            槽候选[i] = 同槽
+        n = 0
+        轮 = 0
+        首个淘汰 = None
+        while any(len(槽候选[i]) > 轮 for i in 顺):
+            for i in 顺:
+                if len(槽候选[i]) <= 轮:
+                    continue
                 if n >= 上限:
                     return 出
-                n += 1
+                原 = 链[i]
+                候选 = 槽候选[i][轮]
                 新 = list(链)
                 新[i] = 候选
+                if 预筛 is not None and 预筛(新) is False:
+                    出["预筛淘汰"] += 1
+                    if 首个淘汰 is None:
+                        首个淘汰 = (i, 原, 候选, 新)
+                    continue
+                n += 1
                 raw = 试跑(新)
                 裁决 = raw.get("verdict")
                 出["尝试"].append({"段": i + 1, "原": 原.get("name"),
@@ -1020,6 +1037,39 @@ class 场域编程会话:
                 if 裁决 == "verified":
                     出["链"], 出["raw"] = 新, raw
                     return 出
+            轮 += 1
+        # 全被快筛挡掉时也留一条正式尝试（可审计：确实判失败，不是没试就放弃）
+        if n == 0 and 首个淘汰 is not None and 上限 > 0:
+            i, 原, 候选, 新 = 首个淘汰
+            raw = 试跑(新)
+            出["尝试"].append({"段": i + 1, "原": 原.get("name"),
+                               "换成": 候选.get("name"), "裁决": raw.get("verdict")})
+        # 判据 BU：同槽换不动时，试「插入自环片」（清洗/加项这类同类型片段）——结构不改，
+        # 只在一个类型边界塞一片，再由断言快筛裁。自环分记 0 后，它们靠这里凭断言进来。
+        if 预筛 is not None and 出["链"] is None:
+            当前 = list(链)
+            for 边界 in range(len(当前) + 1):
+                t = 型(当前[边界]["fin"]) if 边界 == 0 else 型(当前[边界 - 1]["fout"])
+                自环 = [f for f in pool
+                       if 型(f.get("fin")) == t and 型(f.get("fout")) == t
+                       and f["id"] not in {x["id"] for x in 当前}]
+                自环.sort(key=lambda f: (-self.exp._frag_score(need, {**f, "need": f.get("need") or ""}),
+                                        len(f.get("name") or ""), len(f.get("need") or ""), f["id"]))
+                for 候选 in 自环:
+                    新 = 当前[:边界] + [候选] + 当前[边界:]
+                    if 预筛(新) is False:
+                        出["预筛淘汰"] += 1
+                        continue
+                    n += 1
+                    raw = 试跑(新)
+                    裁决 = raw.get("verdict")
+                    出["尝试"].append({"段": 边界 + 1, "原": "(插入自环)",
+                                       "换成": 候选.get("name"), "裁决": 裁决})
+                    if 裁决 == "verified":
+                        出["链"], 出["raw"] = 新, raw
+                        return 出
+                    if n >= 上限:
+                        return 出
         return 出
 
     def 执行(self, 需求, 断言, 输入="", 资料=None, 功能="代码/表格", 目标="str",
@@ -1172,11 +1222,35 @@ class 场域编程会话:
                         行 = [x for x in 段流.getvalue().splitlines() if x.strip()]
                         return json.loads(行[-1]) if 行 else {"verdict": "failed",
                                                               "reason": "组合器无返回"}
-                    回退 = self._槽位回退(raw.get("fragments") or [],
-                                        {row["id"]: row["参与度"] for row in 内部候选},
-                                        pool, need, 试跑)
+                    参与表 = {row["id"]: row["参与度"] for row in 内部候选}
+                    参与表.update(getattr(self, "_参与全表", {}) or {})
+
+                    池表 = {f["id"]: f for f in pool}
+
+                    def 快检(新链):
+                        """判据 BU：步级校验+断言本地快筛，过了才进正式 compose。"""
+                        新链 = [{**池表.get(f["id"], {}), **f} for f in 新链]
+                        缺码 = [f for f in 新链 if not (f.get("code") or "").strip()]
+                        码表 = self.exp.frag_码([f["id"] for f in 缺码]) if 缺码 else {}
+                        全链 = [{**f, "code": (f.get("code") or "").strip() or 码表.get(f["id"], "")}
+                                for f in 新链]
+                        记, 末值 = self.exp.步级校验(全链, input_path, 上限=max(8, len(全链)),
+                                                   返回产出=True)
+                        if 记 and any(x.get("通过") is False for x in 记):
+                            return False
+                        if 末值 is None:
+                            return None       # 末段跳过等：快筛判不了，交给正式试跑
+                        断 = getattr(self.exp, "_断言", None)
+                        if not callable(断):
+                            return None
+                        return all(断(sp, 0, str(末值))[0] for sp in asserts)
+
+                    回退 = self._槽位回退(raw.get("fragments") or [], 参与表,
+                                        pool, need, 试跑, 预筛=快检)
                     if 回退["尝试"]:
                         memo["槽位回退"] = 回退["尝试"]
+                        if 回退.get("预筛淘汰"):
+                            memo["槽位回退预筛"] = 回退["预筛淘汰"]
                         memo["回退原链"] = [f.get("name") for f in (raw.get("fragments") or [])]
                         self._动作("断言回退", "；".join(
                             "第%d段 %s→%s %s" % (a["段"], a["原"], a["换成"], a["裁决"])

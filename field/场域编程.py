@@ -131,6 +131,7 @@ class 场域编程会话:
         self.exp = _册视图(expbook, self.db_path)
         self.exp.DB = self.db_path
         self.state = self._load_state()
+        self.向量维 = self._取维数()
         if not self.state.get("种子已导入"):
             base = os.path.dirname(os.path.abspath(__file__))
             for name in ("frags.example.json", "frags.assoc.json"):
@@ -149,6 +150,29 @@ class 场域编程会话:
         if 变:
             self._动作("指纹变化", "；".join(变) + "，行为可能不同于上一帧", False)
         self._save_state()
+
+    def _取维数(self):
+        """维数不锁死：状态 > 环境变量 EXPBOOK_DIM > 模块默认。
+
+        任意正整数都收，不必是 2 的幂——维数只是哈希桶的个数，不是模型维度。
+        向量不落地（判据 BK2），所以改维数不需要迁移任何历史数据。
+        """
+        for src in (self.state.get("哈希维数"), self.state.get("向量维"),
+                    os.environ.get("EXPBOOK_DIM")):
+            try:
+                if src:
+                    return max(8, int(src))
+            except (TypeError, ValueError):
+                continue
+        return 向量维
+
+    def 设置维数(self, n):
+        """改特征哈希维数并持久化，返回实际生效值。"""
+        n = max(8, int(n))
+        self.向量维 = n
+        self.state["哈希维数"] = n
+        self._save_state()
+        return n
 
     def _迁移证据(self):
         """把题和/工作事件/联想/共现增量同步到统一证据边，返回本次写入条数。
@@ -273,6 +297,7 @@ class 场域编程会话:
         state.setdefault("进行中", None)     # 判据 BJ：一帧里「正在进行的自己」
         state.setdefault("复现", {})         # 判据 BJ：代码指纹
         state.setdefault("迁移游标", {})
+        state.setdefault("哈希维数", None)   # None = 用默认/环境变量；显式设置后持久化
         return state
 
     def 指纹(self):
@@ -687,7 +712,7 @@ class 场域编程会话:
             文档.append((row, f"{row['名称']} {row['_全文'][:2000]}"))
         if not 文档:
             return []
-        余弦 = _余弦矩阵([查询文本], [text for _, text in 文档])[0]
+        余弦 = _余弦矩阵([查询文本], [text for _, text in 文档], self.向量维)[0]
         for (row, _), 相关度 in zip(文档, 余弦):
             key = row["sha256"]
             旧 = self.state["外部记忆"].get(key)
@@ -712,7 +737,7 @@ class 场域编程会话:
             return []
         查询文本 = self.exp.归一词(查询文本)   # 判据 BF：同义词归一只在打分前，不改存储
         文本表 = [self.exp.归一词(f"{f['name']} {f['need']}") for f in pool]
-        余弦 = _余弦矩阵([查询文本], 文本表)[0]
+        余弦 = _余弦矩阵([查询文本], 文本表, self.向量维)[0]
         查询词 = self.exp.tok(查询文本)
         查询词数 = max(1, len(查询词))
         支持表 = 支持表 or [0.0] * len(pool)
@@ -744,7 +769,7 @@ class 场域编程会话:
         if not 片段文本表 or not 外部候选:
             return [0.0] * len(片段文本表)
         候选文 = [f"{c['名称']} {c['摘录']}" for c in 外部候选]
-        M = _余弦矩阵(片段文本表, 候选文)
+        M = _余弦矩阵(片段文本表, 候选文, self.向量维)
         权重 = [float(c["权重"]) for c in 外部候选]
         return [round(min(1.0, max((row[i] * 权重[i] for i in range(len(权重))), default=0.0)), 4)
                 for row in M]
@@ -1055,7 +1080,7 @@ class 场域编程会话:
                 memo["四诊"] = {"望": 望, "闻": 闻, "问": 问, "切": 切}
                 memo["策略组"] = {"望": 望, "闻": 闻, "问": 问, "切": 切,
                                   "内部候选": 内部候选, "外部候选": 外部候选,
-                                  "外部支持": 外部支持, "调制": 调制, "向量维": 向量维,
+                                  "外部支持": 外部支持, "调制": 调制, "向量维": self.向量维,
                                   "融合系数": α, "动作轮": 动作轮,
                                   "规则": "四诊：望定场景、闻排答案、问查回路、切给行动；"
                                           "问未澄清不执行"}
@@ -1174,7 +1199,7 @@ class 场域编程会话:
                 生效轮 = int((self.state.get("快照") or {}).get("轮", 动作轮 + 1))
                 策略组 = {"望": 望, "闻": 闻, "问": 问, "切": 切,
                           "内部候选": 内部候选, "外部候选": 外部候选,
-                          "外部支持": 外部支持, "调制": 新调制 or 调制, "向量维": 向量维,
+                          "外部支持": 外部支持, "调制": 新调制 or 调制, "向量维": self.向量维,
                           "融合系数": α, "动作轮": 动作轮, "生效轮": 生效轮,
                           "衰减游标": int(self.state.get("衰减游标", 0)),
                           "本次动作调制": 调制,

@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、类型归一 5/5、时钟传参 4/4、步级校验 6/6、同义词表 4/4、真实扩样 5/5、失败重规划 6/6、权重增长 7/7、复现 6/6、无意识公式 6/6、扩样二 5/5、片段打分健壮性 7/7、多链合并 9/9、expbook 上游 35/35。</p><h3>场域编程.py（1335 行）</h3><pre># -*- coding: utf-8 -*-
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>场域编程 整合包</title><style>body{max-width:1000px;margin:2em auto;font:15px/1.7 -apple-system,Segoe UI,sans-serif;padding:0 1em;color:#222}pre{background:#f6f6f6;padding:12px;overflow:auto;font-size:12px;line-height:1.45;border-radius:6px}h3{margin-top:1.6em;color:#0a5}h1{border-bottom:2px solid #0a5;padding-bottom:.3em}</style><h1>场域编程 整合包</h1><p>源码与判据原文，单文件无外链。</p><p>验收：回归 16/16、证据 31/31、口径 9/9、锚 9/9、锚接入 6/6、官方交叉 4/4、分权读取 6/6、权重分层 6/6、检索框架层 4/4、判定链 7/7、分层排序 6/6、守卫 19/19、四诊 9/9、链不设上限 8/8、四诊话术 8/8、可打断 8/8、回答修正方向 8/8、预演同池 3/3、预演同参 4/4、类型归一 5/5、时钟传参 4/4、步级校验 6/6、同义词表 4/4、真实扩样 5/5、失败重规划 6/6、权重增长 7/7、复现 6/6、无意识公式 6/6、扩样二 5/5、片段打分健壮性 7/7、多链合并 9/9、维数不锁死 8/8、expbook 上游 35/35。</p><h3>场域编程.py（1360 行）</h3><pre># -*- coding: utf-8 -*-
 &quot;&quot;&quot;场域编程：需求 → 内部记忆/外部检索 → 策略组 → 组合验证 → 记忆回馈 → 一式睡窗归纳。
 
 组合 expbook 中已登记的片段；系统自身不凭空生成函数体。资料可携带可运行代码，
@@ -131,6 +131,7 @@ class 场域编程会话:
         self.exp = _册视图(expbook, self.db_path)
         self.exp.DB = self.db_path
         self.state = self._load_state()
+        self.向量维 = self._取维数()
         if not self.state.get(&quot;种子已导入&quot;):
             base = os.path.dirname(os.path.abspath(__file__))
             for name in (&quot;frags.example.json&quot;, &quot;frags.assoc.json&quot;):
@@ -149,6 +150,29 @@ class 场域编程会话:
         if 变:
             self._动作(&quot;指纹变化&quot;, &quot;；&quot;.join(变) + &quot;，行为可能不同于上一帧&quot;, False)
         self._save_state()
+
+    def _取维数(self):
+        &quot;&quot;&quot;维数不锁死：状态 &gt; 环境变量 EXPBOOK_DIM &gt; 模块默认。
+
+        任意正整数都收，不必是 2 的幂——维数只是哈希桶的个数，不是模型维度。
+        向量不落地（判据 BK2），所以改维数不需要迁移任何历史数据。
+        &quot;&quot;&quot;
+        for src in (self.state.get(&quot;哈希维数&quot;), self.state.get(&quot;向量维&quot;),
+                    os.environ.get(&quot;EXPBOOK_DIM&quot;)):
+            try:
+                if src:
+                    return max(8, int(src))
+            except (TypeError, ValueError):
+                continue
+        return 向量维
+
+    def 设置维数(self, n):
+        &quot;&quot;&quot;改特征哈希维数并持久化，返回实际生效值。&quot;&quot;&quot;
+        n = max(8, int(n))
+        self.向量维 = n
+        self.state[&quot;哈希维数&quot;] = n
+        self._save_state()
+        return n
 
     def _迁移证据(self):
         &quot;&quot;&quot;把题和/工作事件/联想/共现增量同步到统一证据边，返回本次写入条数。
@@ -273,6 +297,7 @@ class 场域编程会话:
         state.setdefault(&quot;进行中&quot;, None)     # 判据 BJ：一帧里「正在进行的自己」
         state.setdefault(&quot;复现&quot;, {})         # 判据 BJ：代码指纹
         state.setdefault(&quot;迁移游标&quot;, {})
+        state.setdefault(&quot;哈希维数&quot;, None)   # None = 用默认/环境变量；显式设置后持久化
         return state
 
     def 指纹(self):
@@ -687,7 +712,7 @@ class 场域编程会话:
             文档.append((row, f&quot;{row[&#x27;名称&#x27;]} {row[&#x27;_全文&#x27;][:2000]}&quot;))
         if not 文档:
             return []
-        余弦 = _余弦矩阵([查询文本], [text for _, text in 文档])[0]
+        余弦 = _余弦矩阵([查询文本], [text for _, text in 文档], self.向量维)[0]
         for (row, _), 相关度 in zip(文档, 余弦):
             key = row[&quot;sha256&quot;]
             旧 = self.state[&quot;外部记忆&quot;].get(key)
@@ -712,7 +737,7 @@ class 场域编程会话:
             return []
         查询文本 = self.exp.归一词(查询文本)   # 判据 BF：同义词归一只在打分前，不改存储
         文本表 = [self.exp.归一词(f&quot;{f[&#x27;name&#x27;]} {f[&#x27;need&#x27;]}&quot;) for f in pool]
-        余弦 = _余弦矩阵([查询文本], 文本表)[0]
+        余弦 = _余弦矩阵([查询文本], 文本表, self.向量维)[0]
         查询词 = self.exp.tok(查询文本)
         查询词数 = max(1, len(查询词))
         支持表 = 支持表 or [0.0] * len(pool)
@@ -744,7 +769,7 @@ class 场域编程会话:
         if not 片段文本表 or not 外部候选:
             return [0.0] * len(片段文本表)
         候选文 = [f&quot;{c[&#x27;名称&#x27;]} {c[&#x27;摘录&#x27;]}&quot; for c in 外部候选]
-        M = _余弦矩阵(片段文本表, 候选文)
+        M = _余弦矩阵(片段文本表, 候选文, self.向量维)
         权重 = [float(c[&quot;权重&quot;]) for c in 外部候选]
         return [round(min(1.0, max((row[i] * 权重[i] for i in range(len(权重))), default=0.0)), 4)
                 for row in M]
@@ -1055,7 +1080,7 @@ class 场域编程会话:
                 memo[&quot;四诊&quot;] = {&quot;望&quot;: 望, &quot;闻&quot;: 闻, &quot;问&quot;: 问, &quot;切&quot;: 切}
                 memo[&quot;策略组&quot;] = {&quot;望&quot;: 望, &quot;闻&quot;: 闻, &quot;问&quot;: 问, &quot;切&quot;: 切,
                                   &quot;内部候选&quot;: 内部候选, &quot;外部候选&quot;: 外部候选,
-                                  &quot;外部支持&quot;: 外部支持, &quot;调制&quot;: 调制, &quot;向量维&quot;: 向量维,
+                                  &quot;外部支持&quot;: 外部支持, &quot;调制&quot;: 调制, &quot;向量维&quot;: self.向量维,
                                   &quot;融合系数&quot;: α, &quot;动作轮&quot;: 动作轮,
                                   &quot;规则&quot;: &quot;四诊：望定场景、闻排答案、问查回路、切给行动；&quot;
                                           &quot;问未澄清不执行&quot;}
@@ -1174,7 +1199,7 @@ class 场域编程会话:
                 生效轮 = int((self.state.get(&quot;快照&quot;) or {}).get(&quot;轮&quot;, 动作轮 + 1))
                 策略组 = {&quot;望&quot;: 望, &quot;闻&quot;: 闻, &quot;问&quot;: 问, &quot;切&quot;: 切,
                           &quot;内部候选&quot;: 内部候选, &quot;外部候选&quot;: 外部候选,
-                          &quot;外部支持&quot;: 外部支持, &quot;调制&quot;: 新调制 or 调制, &quot;向量维&quot;: 向量维,
+                          &quot;外部支持&quot;: 外部支持, &quot;调制&quot;: 新调制 or 调制, &quot;向量维&quot;: self.向量维,
                           &quot;融合系数&quot;: α, &quot;动作轮&quot;: 动作轮, &quot;生效轮&quot;: 生效轮,
                           &quot;衰减游标&quot;: int(self.state.get(&quot;衰减游标&quot;, 0)),
                           &quot;本次动作调制&quot;: 调制,
@@ -6191,6 +6216,65 @@ BA3a 原断言 `len(同槽) == 2`，扩样后同槽位有 4 个片段（清洗�
 ## 五、实测回执
 
 （待跑）
+</pre><h3>判据_场域维数不锁死.md</h3><pre># 判据 BP：维数不锁死（2026-12-23）
+
+## 一、问题
+
+`向量维 = 256` 是模块级常量，调用点硬编码。等于**替使用者拍了一个维数**，且没说依据。
+按 `d ≥ 10n`（n 为单条文本特征数）算，现有短需求只要约 130 维，512 已宽裕；
+但长文档（2000 字 ≈ 700 特征）要到 16384 才把冲突降到 3%（实测见回执）。
+**同一套维数伺候不了双峰语料，所以不许锁死。**
+
+## 二、口径
+
+1. 取值优先级：**会话状态 &gt; 环境变量 `EXPBOOK_DIM` &gt; 模块默认 256**。
+2. 任意正整数都收，**不要求 2 的幂**——维数只是哈希桶个数，不是模型维度。
+3. 下界 8（再小无意义），上界不设硬顶（由调用方自己负责内存）。
+4. `设置维数(n)` 立即生效并持久化到状态，冷启动保持。
+5. 维数存在**会话实例**上，不写回模块常量——多会话各用各的，不串（AT16/AT18 的教训）。
+6. 改维数**不需要迁移任何历史数据**：向量不落地（BK2），每次检索现算。
+7. 归一化与确定性不随维数改变：同一文本在同一维数下永远同一向量、L2 = 1。
+8. 本判据只管「不锁死」，**不主张调大维数能提升能力**——维度提高只减哈希冲突，不产生语义。
+
+## 三、预注册验收
+
+| 编号 | 场景 | 期望 |
+|---|---|---|
+| BP1 | 不设置 | 256 |
+| BP2 | `设置维数(4080)` | 会话 4080，向量长度 4080 |
+| BP3 | `EXPBOOK_DIM=3000` | 3000 |
+| BP4 | 设 1024 后冷启动 | 仍 1024 |
+| BP5 | 1024 维下跑真实任务 | 照常出链、验证通过 |
+| BP6 | 两会话 512 / 2048 | 互不影响 |
+| BP7 | 8 维与 16384 维 | 都不崩 |
+| BP8 | 4080 维下 L2 | 仍为 1 |
+
+## 四、实测回执（2026-12-23，Linux / Python 3.12）
+
+```
+[通过] BP1 未设置时用默认 256
+[通过] BP2 设置 4080 维后向量长度就是 4080（不要求 2 的幂）
+[通过] BP3 EXPBOOK_DIM 生效 3000
+[通过] BP4 维数写进状态，冷启动后保持 1024
+[通过] BP5 1024 维下检索照常出链并验证通过
+[通过] BP6 两个会话各用各的维数，不串 {&#x27;A&#x27;: 512, &#x27;B&#x27;: 2048}
+[通过] BP7 下界 8 与上界 16384 都不崩
+[通过] BP8 4080 维下 L2 归一化仍为 1
+```
+
+8/8。
+
+**碰撞率实测（同一批判据文档，供选维数参考）**
+
+| 文档 | 字数 | 特征 | 256 | 1024 | 4096 | 16384 |
+|---|---|---|---|---|---|---|
+| 判据_场域多链合并.md | 2530 | 713 | 94.7% | 49.6% | 15.8% | 3.1% |
+| 判据_场域证据边.md | 6282 | 1115 | 98.8% | 66.6% | 26.6% | 8.3% |
+
+**短需求（中位 12-13 个特征）在 256 维下冲突率 0.0%**——所以默认值不急着调，
+真正需要大维数的是长文档，而长文档的正解是切块后再编码，不是单纯调大维数。
+
+本回执不覆盖：Windows、Qt 页面、冻结包。
 </pre><h3>判据_场域编程.md</h3><pre># 判据：场域编程会话（先于代码，2026-12-21）
 
 目标：把需求分解、带权内部检索、外部资料备忘、片段组合、动作执行、验证和记忆回写串成一条链。

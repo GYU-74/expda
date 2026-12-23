@@ -27,6 +27,7 @@ import time
 import zlib
 
 _字块式 = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
+槽位回退上限 = 8        # 判据 BR：断言判失败后最多换这么多次同槽候选（不是链长上限）
 外部记忆上限 = 100
 策略账上限 = 50
 向量维 = 256
@@ -974,6 +975,47 @@ class 场域编程会话:
         self._迁移证据()
         return self._响应(status, raw, memo)
 
+    def _槽位回退(self, 链, 参与, pool, need, 试跑, 上限=None):
+        """断言判失败后，回到最没底的那一段换同槽候选重跑（判据 BR）。
+
+        BH 的重规划只管「预跑真抛错」；这里管另一种失败：每段都跑得通，
+        拼起来却过不了断言——典型是某个槽位选了个"能接上但意图不对"的片段。
+        换的顺序按参与度从低到高：最没底的那段最可能是选错了。
+        同槽 = fin/fout 都相同（换完上下游仍接得上），候选顺序沿用 `_frag_score`，
+        与 BH 用同一把尺，不另立一套。换到真通过就停；全试完仍不过，原样返回失败，
+        绝不把「换过一版」当成「已验证」。
+        """
+        出 = {"尝试": [], "链": None, "raw": None}
+        if not 链:
+            return 出
+        上限 = 槽位回退上限 if 上限 is None else max(0, int(上限))
+        型 = lambda t: " ".join(str(t or "").split())
+        占 = {f["id"] for f in 链}
+        顺 = sorted(range(len(链)), key=lambda i: (参与.get(链[i]["id"], 0.0), i))
+        n = 0
+        for i in 顺:
+            原 = 链[i]
+            同槽 = [f for f in pool
+                    if 型(f.get("fin")) == 型(原.get("fin"))
+                    and 型(f.get("fout")) == 型(原.get("fout"))
+                    and f["id"] not in 占]
+            同槽.sort(key=lambda f: (-self.exp._frag_score(need, {**f, "need": f.get("need") or ""}),
+                                    f["id"]))
+            for 候选 in 同槽:
+                if n >= 上限:
+                    return 出
+                n += 1
+                新 = list(链)
+                新[i] = 候选
+                raw = 试跑(新)
+                裁决 = raw.get("verdict")
+                出["尝试"].append({"段": i + 1, "原": 原.get("name"),
+                                   "换成": 候选.get("name"), "裁决": 裁决})
+                if 裁决 == "verified":
+                    出["链"], 出["raw"] = 新, raw
+                    return 出
+        return 出
+
     def 执行(self, 需求, 断言, 输入="", 资料=None, 功能="代码/表格", 目标="str",
              起点="any", 最长链=None, 联想=True, 澄清=None, 续跑=False, 子需求=None):
         need = str(需求 or "").strip()
@@ -1112,6 +1154,29 @@ class 场域编程会话:
                     self._动作("组合", raw.get("reason", "没有可用类型链"), False)
                     self._save_state()
                     return self._响应("已拒绝", raw, memo)
+                if raw["verdict"] == "failed" and not 续跑:
+                    # 判据 BR：链没跑错、只是拼起来过不了断言 → 回最没底的槽位换同槽候选再试。
+                    # 续跑不换：BJ3 要求按帧里那条链复现，换链就不是复现了。
+                    def 试跑(新链):
+                        段流 = io.StringIO()
+                        with contextlib.redirect_stdout(段流):
+                            self.exp.compose(功能, need, 目标, 起点, max_len, False,
+                                             asserts, 0, 1, 60, True, input_path,
+                                             bool(联想), 调制, 时钟, 新链)
+                        行 = [x for x in 段流.getvalue().splitlines() if x.strip()]
+                        return json.loads(行[-1]) if 行 else {"verdict": "failed",
+                                                              "reason": "组合器无返回"}
+                    回退 = self._槽位回退(raw.get("fragments") or [],
+                                        {row["id"]: row["参与度"] for row in 内部候选},
+                                        pool, need, 试跑)
+                    if 回退["尝试"]:
+                        memo["槽位回退"] = 回退["尝试"]
+                        memo["回退原链"] = [f.get("name") for f in (raw.get("fragments") or [])]
+                        self._动作("断言回退", "；".join(
+                            "第%d段 %s→%s %s" % (a["段"], a["原"], a["换成"], a["裁决"])
+                            for a in 回退["尝试"]), bool(回退["链"]))
+                    if 回退["链"] is not None:
+                        raw = 回退["raw"]
                 verdict = raw["verdict"]
                 status = {"verified": "已验证", "failed": "失败",
                           "unverified": "未验证"}[verdict]

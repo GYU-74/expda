@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+from itertools import combinations, product
 import hashlib
 import io
 import json
@@ -28,6 +29,7 @@ import zlib
 
 _字块式 = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
 槽位回退上限 = 8        # 判据 BR：断言判失败后最多换这么多次同槽候选（不是链长上限）
+联合快筛上限 = 300      # 判据 BV：多段联合替换的本地断言快筛总次数上限
 外部记忆上限 = 100
 策略账上限 = 50
 向量维 = 256
@@ -983,7 +985,7 @@ class 场域编程会话:
         self._迁移证据()
         return self._响应(status, raw, memo)
 
-    def _槽位回退(self, 链, 参与, pool, need, 试跑, 上限=None, 预筛=None):
+    def _槽位回退(self, 链, 参与, pool, need, 试跑, 上限=None, 预筛=None, 快筛上限=None):
         """断言判失败后，回到最没底的那一段换同槽候选重跑（判据 BR + BU）。
 
         BH 的重规划只管「预跑真抛错」；这里管另一种失败：每段都跑得通，
@@ -1070,6 +1072,47 @@ class 场域编程会话:
                         return 出
                     if n >= 上限:
                         return 出
+        # 判据 BV：单槽/插自环都不行时，按「改 2 段 → 3 段……」枚举笛卡尔积。
+        # 每一槽仍是同槽候选；每次组合先本地断言快筛，过了才进正式 compose。
+        if 预筛 is not None and 出["链"] is None and len(链) >= 2:
+            快吃 = 0
+            快上 = 联合快筛上限 if 快筛上限 is None else max(0, int(快筛上限))
+            K = len(链)
+            for d in range(2, K + 1):
+                if 快吃 >= 快上 or n >= 上限:
+                    break
+                位组们 = sorted(
+                    combinations(range(K), d),
+                    key=lambda g: (sum(参与.get(链[i]["id"], 0.0) for i in g), g))
+                组数 = max(1, len(位组们))
+                每槽 = max(2, int((快上 / 组数) ** (1.0 / d))) if 快上 else 2
+                for 位组 in 位组们:
+                    候选表 = [槽候选[i][:每槽] for i in 位组]
+                    if any(not x for x in 候选表):
+                        continue
+                    for 组合 in product(*候选表):
+                        if 快吃 >= 快上 or n >= 上限:
+                            break
+                        新链 = list(链)
+                        for i, c in zip(位组, 组合):
+                            新链[i] = c
+                        快吃 += 1
+                        if 预筛(新链) is False:
+                            出["预筛淘汰"] += 1
+                            continue
+                        n += 1
+                        raw = 试跑(新链)
+                        裁决 = raw.get("verdict")
+                        改动 = [{"段": i + 1, "原": 链[i].get("name"), "换成": c.get("name")}
+                                for i, c in zip(位组, 组合)]
+                        出["尝试"].append({"段": 位组[0] + 1, "原": 改动[0]["原"],
+                                           "换成": 改动[0]["换成"], "裁决": 裁决,
+                                           "改动": 改动})
+                        if 裁决 == "verified":
+                            出["链"], 出["raw"] = 新链, raw
+                            return 出
+                if 快吃 >= 快上 or n >= 上限:
+                    break
         return 出
 
     def 执行(self, 需求, 断言, 输入="", 资料=None, 功能="代码/表格", 目标="str",
@@ -1252,9 +1295,15 @@ class 场域编程会话:
                         if 回退.get("预筛淘汰"):
                             memo["槽位回退预筛"] = 回退["预筛淘汰"]
                         memo["回退原链"] = [f.get("name") for f in (raw.get("fragments") or [])]
-                        self._动作("断言回退", "；".join(
-                            "第%d段 %s→%s %s" % (a["段"], a["原"], a["换成"], a["裁决"])
-                            for a in 回退["尝试"]), bool(回退["链"]))
+                        def 回退话(a):
+                            if a.get("改动"):
+                                return "第%s段 %s %s" % (
+                                    "、".join(str(x["段"]) for x in a["改动"]),
+                                    "；".join("%s→%s" % (x["原"], x["换成"])
+                                             for x in a["改动"]), a["裁决"])
+                            return "第%d段 %s→%s %s" % (a["段"], a["原"], a["换成"], a["裁决"])
+                        self._动作("断言回退", "；".join(回退话(a) for a in 回退["尝试"]),
+                                  bool(回退["链"]))
                     if 回退["链"] is not None:
                         raw = 回退["raw"]
                 verdict = raw["verdict"]

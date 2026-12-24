@@ -17,14 +17,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import threading
 import time
 
-# 关联视图的条目上限：只是视图，删掉不影响账；超出按拍号先进先出
-联想条目上限 = 20000
-# 每写这么多行入流落一次快照：起机只需重放尾段（快照仍是同一份账，不是第二份）
-快照每 = 500
+# 不设条目上限：联想视图保留全部入流索引（与日志同序，不截断）。
+# 快照触发不设固定阈值：行数比上次快照翻倍才落一次（1,2,4,8…自缩放）。
+
+
+def _规维(反馈):
+    """外部反馈 → 维表。维名归一（strip+casefold），免得 'Color' 与 'color' 对不上同一维。"""
+    try:
+        if isinstance(反馈, dict):
+            return {str(k).strip().casefold(): float(v) for k, v in 反馈.items()}
+        if isinstance(反馈, (list, tuple)):
+            return {"d%d" % i: float(v) for i, v in enumerate(反馈)}
+    except (TypeError, ValueError):
+        return {}
+    return {}
 
 
 def sha16(文):
@@ -49,9 +60,18 @@ class 记忆账:
         self.宿主 = self.一式.eng
         self.索引 = {}          # 文 → {次数, 拍, 时, 源, 对}（视图；丢了只少联想线索）
         self.视图表 = {}
+        # 边靠踩：每条分子对的“最后被踩的拍”与反向索引（分子 → 键）。
+        # 没被踩的边按 学习率/上限 折现（用一式已有常数，零新常数）——梦写的一笔没人跟踩就淡掉。
+        self.踩拍 = {}
+        self.含 = {}
+        # 事件签名去重：反复说同一句话只是“调用”，不算新事件，不该涨权。
+        # 签名 = 文|题|极|源（带源：榜样说的与真人说的算两个事件）。
+        self.已见事件 = set()
+        self.调用数 = {}
         self.入流总数 = 0
         self.已写行数 = 0
         self.重放行数 = 0
+        self._末快照 = 0        # 上次落快照时的日志行数（翻倍才落下一次，自缩放无固定阈值）
         self.快照 = os.path.join(self.根, "记忆账快照.json")
         self._重放()
 
@@ -70,12 +90,13 @@ class 记忆账:
                 if 0 <= int(s.get("日志行数", -1)) <= 总行:
                     self._恢复(s)
                     起 = int(s["日志行数"])
+                    self._末快照 = 起
             except Exception:
                 起 = 0                       # 快照坏了就当没快照，宁可慢也不带病
         if 起 == 0:
             self.入流总数 = 0
         self._重放到尾(起)
-        self._建索引()                        # 联想是视图：只留最近 联想条目上限 条，不影响账
+        self._建索引()                        # 联想是视图：全量索引，不截断，不影响账
         self.已写行数 = 总行
 
     def _重放到尾(self, 起=0):
@@ -131,12 +152,14 @@ class 记忆账:
             盒.v = float(v)
             宿.W[k] = mod.Dot({"权": 盒})
 
+    def _该快照(self):
+        """行数比上次落快照翻倍才落（1,2,4,8…）：不自造阈值，随账自缩放。"""
+        return self.已写行数 >= max(1, self._末快照 * 2)
+
     def _写快照(self):
-        """每写若干行落一次快照；账太大就不写（宁慢不炸），起机回落到全量重放。"""
+        """落一次快照（日志行数/入流数 与已写入行对齐）；不设大小上限。"""
         宿 = self.宿主
         W = 宿.W
-        if len(W) > 500000:
-            return
         缓 = [{k: getattr(a, k) for k in ("文", "题", "极", "源", "权", "生",
                                           "印证", "态", "合自", "判")}
               for a in 宿.缓]
@@ -149,6 +172,7 @@ class 记忆账:
             json.dump(obj, f, ensure_ascii=False)
             f.flush()
         os.replace(tmp, self.快照)
+        self._末快照 = self.已写行数
 
     def _一拍(self, d):
         """推进一拍：入流律把断言放进缓，共积律把 学习率×权 当场加进 W。"""
@@ -161,7 +185,23 @@ class 记忆账:
             "极": 1 if int(d.get("极", 1) or 1) >= 0 else -1,
             "源": str(d.get("源") or "真人"),
             "权": float(d.get("权", 1.0)),
+            "维": d.get("维") or {},
         }])
+        return {"拍": int(self.宿主.机.拍)}
+
+    def _一拍多(self, 行们):
+        """并列式：同一拍内多条入流，谁也不吞谁（不合成总分）。"""
+        批 = []
+        for d in 行们:
+            文 = str(d.get("文") or "")
+            if not 文.strip():
+                continue
+            批.append({"文": 文, "题": str(d.get("题") or 自动题(文)),
+                       "极": 1 if int(d.get("极", 1) or 1) >= 0 else -1,
+                       "源": str(d.get("源") or "真人"),
+                       "权": float(d.get("权", 1.0)),
+                       "维": d.get("维") or {}})
+        self.一式.外部拍(批)
         return {"拍": int(self.宿主.机.拍)}
 
     def _记索引(self, 行, 计总数=True):
@@ -171,6 +211,14 @@ class 记忆账:
         旧 = self.索引.get(文)
         对 = set(self.宿主.对(文))
         分 = set(self.宿主.分子(文))
+        # 边靠踩：本句每次入流算“踩”过它的所有对；顺带建反向索引（含该分子的所有键）
+        self.已见事件.add(sha16(文 + "|" + str(行.get("题") or "") + "|" +
+                              str(int(行.get("极", 1) or 1)) + "|" + str(行.get("源") or "")))
+        踩 = int(行.get("拍") or 0) or int(self.宿主.机.拍) or 1   # 拍未知按当前拍，免被当成“很久没踩”
+        for k in 对:
+            self.踩拍[k] = 踩
+            for m in str(k).split("|"):
+                self.含.setdefault(m, set()).add(k)
         if 旧 is None:
             self.索引[文] = {"次数": 1, "拍": int(行.get("拍") or 0),
                              "时": int(行.get("时") or 0),
@@ -179,10 +227,6 @@ class 记忆账:
             旧.update({"次数": 旧.get("次数", 0) + 1, "拍": int(行.get("拍") or 旧.get("拍", 0)),
                        "时": int(行.get("时") or 旧.get("时", 0)),
                        "源": str(行.get("源") or 旧.get("源", "")), "对": 对, "分": 分})
-        if len(self.索引) > 联想条目上限:
-            最旧 = sorted(self.索引, key=lambda k: self.索引[k].get("拍", 0))
-            for k in 最旧[:len(self.索引) - 联想条目上限]:
-                self.索引.pop(k, None)
         if 计总数:
             self.入流总数 += 1
 
@@ -192,7 +236,17 @@ class 记忆账:
         文 = str(文 or "")
         if not 文.strip():
             raise ValueError("入流文本不能为空")
-        行 = {"文": 文, "题": str(题 or 自动题(文)), "极": int(极),
+        题k = str(题 or 自动题(文))
+        签 = sha16(文 + "|" + 题k + "|" + str(int(极)) + "|" + str(源))
+        with self._锁:
+            if 签 in self.已见事件:      # 同一事件重复 = 调用：只记次数，不推拍、不加权
+                self.调用数[签] = self.调用数.get(签, 0) + 1
+                return {"文": 文, "题": 题k, "极": int(极), "源": str(源),
+                        "权": float(权), "维": 维, "时": int(time.time()),
+                        "拍": int(self.宿主.机.拍), "调用": True,
+                        "调用次数": self.调用数[签]}
+            self.已见事件.add(签)
+        行 = {"文": 文, "题": 题k, "极": int(极),
               "源": str(源), "权": float(权), "维": 维, "时": int(time.time())}
         with self._锁:
             r = self._一拍(行)
@@ -203,9 +257,46 @@ class 记忆账:
                     f.flush()   # 只 flush 到 OS：训练每拍一条，逐条 fsync 会把训练拖慢
                 self.已写行数 += 1
             self._记索引(行)
-            if 记 and self.已写行数 % 快照每 == 0:
+            if 记 and self._该快照():
                 self._写快照()      # 快照的 日志行数/入流数 与已写入的行严格对齐
             return dict(行)
+
+    def 入流并列式(self, 文, 式子表, 源="助手", 权=1.0):
+        """一轮凝练成一条并列式：多个子式同拍入流，互不吞并。
+
+        `式子表` = [{"文":…, "题":…, "极":±1, "权":…, "维":{…}}, …]
+        并列式不合成总分：每个子式各自进账，同拍表示"它们是同一轮里的并列项"。
+        """
+        式子 = list(式子表 or [])
+        if not 式子:
+            raise ValueError("并列式至少要有一个子式")
+        行们 = []
+        for 子 in 式子:
+            文k = str(子.get("文") or 文)
+            行们.append({"文": 文k, "题": str(子.get("题") or 自动题(文k)),
+                         "极": int(子.get("极", 1) or 1), "源": str(子.get("源") or 源),
+                         "权": float(子.get("权", 权)), "维": 子.get("维"),
+                         "时": int(time.time())})
+        with self._锁:
+            r = self._一拍多(行们)
+            for 行 in 行们:
+                行["拍"] = r["拍"]
+                self._记索引(行)
+                self.已写行数 += 1
+                with open(self.日志, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(行, ensure_ascii=False) + "\n")
+            if self._该快照():
+                self._写快照()
+        return {"拍": r["拍"], "条数": len(行们), "式子": [x["文"] for x in 行们]}
+
+    def 入流外部(self, 文, 反馈, 权=1.0):
+        """外部模型的反馈并进同一份账（只留通路，不绑定具体模型）。
+
+        `反馈` 可为 {维名: 值} 或稠密向量 [v0, v1, ...]。
+        只借反馈、不借推理：外部权重不进账，进账的只有这一条反馈；
+        源=外部，抛掉之后仍能追到"这条维最初是谁带来的"。
+        """
+        return self.入流(文, 源="外部", 权=权, 维=_规维(反馈))
 
     def 入流批量(self, 文表, 源="榜样", 权=1.0, 维=None):
         """一次进多条（训练一片一拍一条），返回真正入账的条数。"""
@@ -223,15 +314,27 @@ class 记忆账:
         """该文本在这份账里的地位：权=它在 W 里所有分子对的权和（不截断）。"""
         文 = str(文 or "")
         with self._锁:
+            if not self.含 and self.宿主.W:     # 重放后惰性重建反向索引（纯视图，不写账）
+                for k in self.宿主.W:
+                    for m in str(k).split("|"):
+                        self.含.setdefault(m, set()).add(k)
             W = self.宿主.W
-            对 = self.宿主.对(文)
+            对 = set(self.宿主.对(文))
+            分子 = set(self.宿主.分子(文))
+            for k in 对:
+                分子 |= set(str(k).split("|"))
+            键集 = set(对)
+            for m in 分子:                      # 跨对也读：章鱼|老师 同时挂在两端账下
+                键集 |= self.含.get(m, set())
+            今 = int(self.宿主.机.拍)
+            率 = self._衰率()
             权 = 0.0
             数 = 0
             最强 = 0.0
-            for k in 对:
+            for k in 键集:
                 if k not in W:          # 只读不建：查账不许顺手造键
                     continue
-                v = float(W[k].权)
+                v = float(W[k].权) * ((1.0 - 率) ** max(0, 今 - int(self.踩拍.get(k, 今))))
                 权 += v
                 数 += 1
                 if abs(v) > abs(最强):
@@ -239,9 +342,50 @@ class 记忆账:
             活 = [a for a in self.宿主.缓 if a.文 == 文]
             印 = self.索引.get(文) or {}
             末 = 活[-1] if 活 else None   # 同句多次入流：以最末一条断言语为准（两源只叠拍序，不覆盖账）
+            # 位与权是两件事（职衔／职务）：
+            #   权＝这份量在账上的份量，实时涨落；
+            #   位＝DNA 链上的席位，只收“达到 1”的条目，同链按**上链时间**排（第一天 > 吃饭）。
+            # 所以位不是权的函数：权涨到天上，位也不动；跌下 1 就下链（位消失）。
+            位 = None
+            在上链 = False
+            链上数 = 0
+            根权 = 0.0
+            根文 = None
+            根生 = None
+            for a in self.宿主.缓:
+                if a.源 == "真" and a.态 == "活" and (根生 is None or a.生 < 根生):
+                    根文, 根生 = a.文, a.生       # 第一天／第一次命名：最早的那条真源
+            if 根文 is not None:
+                for k in self.宿主.对(根文):
+                    if k in W:
+                        根权 += float(W[k].权)
+            # DNA 链：权达到 1（单位是源式里的 1，不是新常数）且仍活着；同一文只占一个席位（取最早）
+            最早 = {}
+            for a in self.宿主.缓:
+                if a.态 != "活":
+                    continue
+                权a = 0.0
+                for k in self.宿主.对(a.文):
+                    if k in W:
+                        权a += float(W[k].权)
+                if 权a >= 1.0:
+                    旧 = 最早.get(a.文)
+                    if 旧 is None or a.生 < 旧[0]:
+                        最早[a.文] = (a.生, a.文, a)
+            链 = sorted(最早.values(), key=lambda t: (t[0], t[1]))   # 时间给位意义：越早上链位越高
+            链上数 = len(链)
+            for k, (_, 文k, ak) in enumerate(链):
+                if 文k == 文:              # 按文匹配：同文多次入流只占一个席位
+                    位, 在上链 = k, True
+                    break
         return {"文": 文, "sha16": sha16(文),
                 "权": round(权, 6), "对": 数, "最强对权": round(最强, 6),
-                "在册": bool(活),
+                "位": 位, "在上链": 在上链, "链上数": 链上数, "根权": round(根权, 6),
+                "维数": (sum(1 for v in ((getattr(末, "维", None) or {}) if 末 is not None else {}).values()
+                           if float(v or 0) > 0)),
+                "维表": dict(getattr(末, "维", None) or {}) if 末 is not None else {},
+                "无尺": bool(末 is not None and 根权 <= 0),
+                "在册": bool(活) or (文 in self.索引),   # 断言可被忘，账（日志）不丢
                 "态": 末.态 if 末 else "未入流",
                 "源": 末.源 if 末 else (印.get("源") or ""),
                 "印证": max([int(a.印证) for a in 活], default=0),
@@ -249,6 +393,17 @@ class 记忆账:
                 "入流次数": 印.get("次数", 0),
                 "最近入流": ({"拍": 印.get("拍"), "时": 印.get("时"),
                               "源": 印.get("源")} if 印 else None)}
+
+    def _衰率(self):
+        """边衰速率＝一式已有的遗忘率 (1−供.衰)，零新常数；读不到就不衰（0）。
+
+        之前误用了 `供.学习率`(0.3) 当遗忘率——那是学习速率，遗忘率该是 (1−0.85)=0.15。
+        用错的结果：每拍涨 30%、折 30%，净值 -9%，权反而越训越低。
+        """
+        try:
+            return max(0.0, 1.0 - float(self.一式.env["供"]["衰"]))
+        except Exception:
+            return 0.0
 
     def 读W批量(self, 文表):
         return [self.读W(t) for t in (文表 or [])]
